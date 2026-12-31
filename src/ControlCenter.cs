@@ -371,7 +371,17 @@ namespace OpenDock
             DockPanel.SetDock(dot, Dock.Left);
             dock.Children.Add(dot);
             var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
-            words.Children.Add(Text(name, name.Length > 10 ? 12.5 : 14, FontWeights.SemiBold));   // "Stage Manager" fits too
+            var title=Text(name,name.Length>10?12.5:14,FontWeights.SemiBold);
+            if(name=="Stage Manager")
+            {
+                dock.Margin=new Thickness(7,0,7,0);
+                dot.Width=dot.Height=34;
+                words.Margin=new Thickness(5,0,0,0);
+                t.ToolTip="Stage Manager";
+                words.Children.Add(new Viewbox { Stretch=Stretch.Uniform, StretchDirection=StretchDirection.DownOnly,
+                    HorizontalAlignment=HorizontalAlignment.Left, Child=title });
+            }
+            else words.Children.Add(title);
             sub = Text("", 11.5, FontWeights.Normal, true);
             words.Children.Add(sub);
             dock.Children.Add(words);

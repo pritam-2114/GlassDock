@@ -23,6 +23,8 @@ namespace OpenDock
         static readonly Dictionary<Window, Action> panels = new Dictionary<Window, Action>();   // open glass panels, and how to close them
         static readonly DispatcherTimer watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
         static bool wasDown, clicked;
+        static Native.POINT pressedAt;
+        static bool tickPosted,escapeDown;
 
         // A tap quicker than the 40ms check would slip between two looks at the buttons, so while something is
         // open a low-level mouse hook also notes every press (and is removed the moment nothing is open).
@@ -34,7 +36,21 @@ namespace OpenDock
         static readonly MouseProc proc = (code, w, l) =>
         {
             int m = (int)w;
-            if (code >= 0 && (m == 0x0201 /* LBUTTONDOWN */ || m == 0x0204 /* RBUTTONDOWN */)) clicked = true;
+            if (code >= 0 && (m == 0x0201 /* LBUTTONDOWN */ || m == 0x0204 /* RBUTTONDOWN */))
+            {
+                // Remember where the press began. When the cursor moves before
+                // the next timer tick, that later point must not decide dismissal.
+                pressedAt.X=Marshal.ReadInt32(l); pressedAt.Y=Marshal.ReadInt32(l,4);
+                clicked=true;
+                if(!tickPosted)
+                {
+                    tickPosted=true;
+                    watch.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(()=>{
+                        tickPosted=false;
+                        if(clicked && watch.IsEnabled) Tick();
+                    }));
+                }
+            }
             return CallNextHookEx(hook, code, w, l);
         };
         static IntPtr hook;
@@ -56,6 +72,7 @@ namespace OpenDock
         public static void Watch(Window w, Action dismiss)
         {
             panels[w] = dismiss;
+            if(w is BackgroundAppsWindow) escapeDown=GetAsyncKeyState(0x1b)<0;
             wasDown = Down(); clicked = false;
             Listen(true);
             watch.Start();
@@ -66,6 +83,11 @@ namespace OpenDock
         static bool Down() { return (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0; }
 
         static bool IsOpen(Control c) { var cm = c as ContextMenu; return cm != null ? cm.IsOpen : ((MenuItem)c).IsSubmenuOpen; }
+
+        internal static void WatchMenu(ContextMenu menu)
+        {
+            if(menu.IsOpen && !open.Contains(menu)) Track(menu);
+        }
 
         static void Track(Control c)
         {
@@ -80,34 +102,53 @@ namespace OpenDock
             open.RemoveAll(c => !IsOpen(c));
             foreach (var w in panels.Keys.Where(w => !w.IsVisible).ToList()) panels.Remove(w);
             if (open.Count == 0 && panels.Count == 0) { watch.Stop(); Listen(false); clicked = false; return; }
+            if(panels.Count>0)
+            {
+                bool esc=GetAsyncKeyState(0x1b)<0;
+                if(esc && !escapeDown && open.Count==0)
+                    foreach(var w in panels.Keys.OfType<BackgroundAppsWindow>().ToList()) panels[w]();
+                escapeDown=esc;
+            }
             bool down = Down();
-            bool press = (down && !wasDown) || clicked;
+            bool hooked=clicked;
+            bool press = (down && !wasDown) || hooked;
             clicked = false;
             if (press)
             {
-                Native.POINT p;
-                Native.GetCursorPos(out p);
-                IntPtr under = Native.GetAncestor(WindowFromPoint(p), 2);
-                bool inMenu = Inside(under);
-                if (!inMenu)
-                    foreach (var c in open.ToList())
-                    {
-                        var cm = c as ContextMenu;
-                        if (cm != null) cm.IsOpen = false; else ((MenuItem)c).IsSubmenuOpen = false;
-                    }
-                // a click in a menu a panel opened (the timer's, the output picker) leaves the panel open
-                if (!inMenu)
-                    foreach (var pair in panels.ToList())
-                        if (new WindowInteropHelper(pair.Key).Handle != under) pair.Value();
+                Native.POINT p=pressedAt;
+                if(!hooked) Native.GetCursorPos(out p);
+                DismissOutside(p);
             }
             wasDown = down;
         }
 
+        internal static void DismissOutside(Native.POINT p)
+        {
+            var under=Native.GetAncestor(WindowFromPoint(p),2);
+            if(Inside(under,p)) return;
+            foreach(var c in open.ToList())
+            {
+                var cm=c as ContextMenu;
+                if(cm!=null) cm.IsOpen=false;
+                else ((MenuItem)c).IsSubmenuOpen=false;
+            }
+            foreach(var pair in panels.ToList())
+            {
+                var tray=pair.Key as BackgroundAppsWindow;
+                if(tray!=null)
+                {
+                    if(!tray.ContainsPress(under,p)) pair.Value();
+                }
+                else if(new WindowInteropHelper(pair.Key).Handle!=under) pair.Value();
+            }
+        }
+
         // Is the cursor over an open menu, or the menu bar title that opened one?
-        static bool Inside(IntPtr under)
+        static bool Inside(IntPtr under,Native.POINT point)
         {
             foreach (var c in open)
             {
+                if(!IsOpen(c)) continue;
                 var roots = new List<Visual> { c };
                 var mi = c as MenuItem;
                 var popup = mi != null && mi.Template != null ? mi.Template.FindName("PART_Popup", mi) as Popup : null;
@@ -115,7 +156,12 @@ namespace OpenDock
                 foreach (var v in roots)
                 {
                     var src = PresentationSource.FromVisual(v) as HwndSource;
-                    if (src != null && src.Handle == under) return true;
+                    if(src==null || src.Handle!=under) continue;
+                    var cm=c as ContextMenu;
+                    var border=cm==null || cm.Template==null?null:cm.Template.FindName("Bd",cm) as FrameworkElement;
+                    if(border==null || !border.IsLoaded) return true;
+                    var local=border.PointFromScreen(new Point(point.X,point.Y));
+                    if(new Rect(border.RenderSize).Contains(local)) return true;
                 }
             }
             return false;

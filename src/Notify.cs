@@ -318,7 +318,7 @@ namespace OpenDock
             var layers = new Grid();
             layers.Children.Add(sheen); layers.Children.Add(g); layers.Children.Add(close);
             card.Child = layers;
-            Content = card;
+            Content = card; GlassRim.Panel(card);
 
             card.MouseEnter += delegate { life.Stop(); close.Opacity = 1; };
             card.MouseLeave += delegate { close.Opacity = 0; life.Start(); };

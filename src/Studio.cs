@@ -76,7 +76,7 @@ namespace OpenDock
             var position=new ComboBox { ItemsSource=new[]{"Bottom","Left","Right"},SelectedIndex=draft.Position,Width=180 }; position.SelectionChanged+=delegate { draft.Position=position.SelectedIndex; }; Row(group,position);
             AddSwitch(group,"Magnification",draft.Magnify,v=>draft.Magnify=v,false); AddSwitch(group,"Auto-hide",draft.AutoHide,v=>draft.AutoHide=v,false);
             AddSwitch(group,"Uniform icon tiles",draft.Tiles,v=>draft.Tiles=v,false);
-            AddSwitch(group,"Original live glass (excluded from recordings)",draft.LiveGlass,v=>draft.LiveGlass=v,false);
+            AddSwitch(group,"Live glass over windows and desktop",draft.LiveGlass,v=>draft.LiveGlass=v,false);
             var title=new TextBox { Text="My theme",Width=190,Margin=new Thickness(4),Padding=new Thickness(6) }; Row(group,title);
             Row(group,Pill("Apply Preview",draft.Apply));
             Row(group,Pill("Save Theme",()=> { if(string.IsNullOrWhiteSpace(title.Text)) return; draft.Name=title.Text.Trim(); Workspace.Data.Themes.RemoveAll(t=>t.Name==draft.Name); Workspace.Data.Themes.Add(Workspace.Json.Deserialize<DockTheme>(Workspace.Json.Serialize(draft))); Workspace.Save(); Show("Workspace",false); }));

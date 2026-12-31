@@ -139,8 +139,7 @@ namespace OpenDock
         static string[] Dirs()
         {
             var d = new List<string> { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory) };
-            string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
-            if (!string.IsNullOrEmpty(common) && Directory.Exists(common)) d.Add(common);
+            // Shared Windows shortcuts stay available in Launchpad and Explorer.
             return d.Where(Directory.Exists).ToArray();
         }
 

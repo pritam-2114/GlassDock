@@ -11,11 +11,8 @@ using System.Windows.Threading;
 
 namespace OpenDock
 {
-    // The Genie and the close animation for every app's windows, not just OpenDock's. Windows won't let one app
-    // hide another's window, so the effect is played from a picture: OpenDock takes one when your pointer heads
-    // for a window's title-bar buttons (and shortly after you switch to a window), and plays it the moment Windows
-    // reports the window minimizing or closing. Restoring from the Dock brings the window back off screen, plays
-    // the Genie backwards from a fresh picture, then puts the window in its place.
+    // Animate a recent picture of the app or a live Windows thumbnail if no
+    // picture is ready. The actual window is minimized while its image moves.
     static class AppEffects
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -25,14 +22,27 @@ namespace OpenDock
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
         [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
 
-        class Shot { public BitmapSource Image; public Native.RECT Window, Frame; public DateTime At; }
+        class Shot { public uint Pid; public BitmapSource Image; public Native.RECT Window, Frame; public DateTime At; }
 
         static readonly Dictionary<IntPtr, Shot> shots = new Dictionary<IntPtr, Shot>();
         static readonly HashSet<IntPtr> ours = new HashSet<IntPtr>();   // windows OpenDock is minimizing/restoring itself
         static readonly List<Native.WinEventProc> keep = new List<Native.WinEventProc>();
         static readonly uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         static DispatcherTimer hover;
-        static IntPtr capturing;
+        static readonly HashSet<IntPtr> capturing = new HashSet<IntPtr>();
+        static IntPtr requestedClose;
+        static DateTime requestedAt;
+        static uint Owner(IntPtr h) { uint pid; Native.GetWindowThreadProcessId(h,out pid); return pid; }
+
+        internal static void Anticipate(IntPtr h)
+        {
+            if (hover != null && !WindowFx.Busy) Capture(h, true);
+        }
+        internal static void ClosingFromDock(IntPtr h)
+        {
+            if (!Closing || hover==null || Owner(h)==myPid) return;
+            requestedClose=h; requestedAt=DateTime.UtcNow;
+        }
         static int minimizing;     // several windows minimizing at once (Show Desktop) get no effect
         static DateTime burst;
 
@@ -55,7 +65,7 @@ namespace OpenDock
             {
                 // A picture a moment after you switch to a window covers Win+Down and other keyboard minimizes.
                 var w = Native.GetAncestor(h, 2);
-                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(235) };
                 t.Tick += delegate { t.Stop(); if (Native.GetAncestor(Native.GetForegroundWindow(), 2) == w) Capture(w, false); };
                 t.Start();
             };
@@ -83,17 +93,21 @@ namespace OpenDock
 
         static void Capture(IntPtr h, bool hurry)
         {
-            if (!On || !AppWindow(h) || capturing != IntPtr.Zero || Windows.FullscreenOn(Sys.Screens().FirstOrDefault(s => s.Monitor == Native.MonitorFromWindow(h, 2)) ?? DisplayLayout.Selected)) return;
+            if (!On || WindowFx.Busy || !AppWindow(h) || capturing.Count>=2 || capturing.Contains(h)) return;
             Shot old;
-            // (a full-window capture: while the pointer rests near the buttons, every 2 s is plenty)
-            if (shots.TryGetValue(h, out old) && (DateTime.UtcNow - old.At).TotalMilliseconds < (hurry ? 2000 : 3000)) return;
-            capturing = h;
-            int topW, topH; var top = TrafficLights.TopPicture(h, out topW, out topH);   // (its title bar as it's seen, with the lights)
-            Task.Run(() => Take(h, top, topW, topH)).ContinueWith(t =>
+            uint pid=Owner(h);
+            // Check the cache before enumerating monitors and top-level windows.
+            if (shots.TryGetValue(h,out old) && old.Pid==pid &&
+                (DateTime.UtcNow-old.At).TotalMilliseconds < (hurry?1600:2500)) return;
+            if (Windows.FullscreenOn(Sys.Screens().FirstOrDefault(s=>s.Monitor==Native.MonitorFromWindow(h,2)) ?? DisplayLayout.Selected)) return;
+            int topW, topH; var top=TrafficLights.TopPicture(h,out topW,out topH);
+            capturing.Add(h);
+            Task.Run(()=>Take(h,top,topW,topH)).ContinueWith(t=>
             {
-                capturing = IntPtr.Zero;
-                if (t.Result == null) return;
-                shots[h] = t.Result;
+                capturing.Remove(h);
+                if (t.Exception!=null || t.Result==null || Owner(h)!=pid || !Native.IsWindowVisible(h) || Native.IsIconic(h)) return;
+                t.Result.Pid=pid;
+                shots[h]=t.Result;
                 Trim();
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
@@ -205,7 +219,7 @@ namespace OpenDock
             if ((DateTime.UtcNow - burst).TotalMilliseconds > 250) { burst = DateTime.UtcNow; minimizing = 0; }
             if (++minimizing > 1) return;    // Show Desktop and friends: no Genie storm
             Shot s;
-            if (!shots.TryGetValue(h, out s) || (DateTime.UtcNow - s.At).TotalSeconds > 20 || WindowFx.Busy) return;
+            if (!shots.TryGetValue(h, out s) || s.Pid!=Owner(h) || (DateTime.UtcNow - s.At).TotalSeconds > 20 || WindowFx.Busy) return;
             // Only if the picture is of the window where it was (it may have moved or resized since).
             var p = new PLACEMENT { length = Marshal.SizeOf(typeof(PLACEMENT)) };
             if (!GetWindowPlacement(h, ref p)) return;
@@ -216,39 +230,60 @@ namespace OpenDock
             WindowFx.Minimize(s.Image, frame, IconFor(h, frame), false, Settings.MinimizeEffect == 0, null, null);
         }
 
-        // From the Dock: the picture is taken right now, then the window goes.
-        public static void Minimize(IntPtr h)
+        // One owner for the lifetime of the animation. A second click flips
+        // the direction in place, including when Windows still reports the old state.
+        static void Transfer(IntPtr h, uint pid, BitmapSource image, Rect frame, bool restore)
         {
-            if (!Minimizing || !AppWindow(h) || WindowFx.Busy) { Native.ShowWindow(h, Native.SW_MINIMIZE); return; }
-            int topW, topH; var top = TrafficLights.TopPicture(h, out topW, out topH); var s = Take(h, top, topW, topH);
+            var motion=new WindowFx.Transfer { Target=h, Released=()=>ours.Remove(h) };
+            bool show=restore;
+            Action hide=()=>{ if(Owner(h)==pid && !Native.IsIconic(h))Native.ShowWindow(h,Native.SW_MINIMIZE); };
+            Action finish=()=>{
+                show=restore!=motion.Reversed;
+                if(Owner(h)!=pid)return;
+                if(show)Native.Activate(h); else hide();
+            };
             ours.Add(h);
-            Later(1500, () => ours.Remove(h));
-            if (s == null) { Native.ShowWindow(h, Native.SW_MINIMIZE); return; }
-            shots[h] = s;
-            Trim();
-            var frame = Dip(s.Frame);
-            // The window goes once the effect's first frame covers it.
-            WindowFx.Minimize(s.Image, frame, IconFor(h, frame), false, Settings.MinimizeEffect == 0, () => Native.ShowWindow(h, Native.SW_MINIMIZE), null);
+            try
+            {
+                WindowFx.Minimize(image,frame,IconFor(h,frame),restore,Settings.MinimizeEffect==0,
+                    restore?null:hide,finish,
+                    ()=>Owner(h)!=pid || (show ? !Native.IsIconic(h) && Native.IsWindowVisible(h) : Native.IsIconic(h)),motion);
+            }
+            catch(Exception ex){ ours.Remove(h); App.Log(ex); finish(); }
         }
 
-        // ---------- restoring ----------
+        public static void Minimize(IntPtr h)
+        {
+            if(WindowFx.Reverse(h))return;
+            if(!Minimizing || !AppWindow(h) || !WindowFx.Prepare()) { Native.ShowWindow(h,Native.SW_MINIMIZE); return; }
+            uint pid=Owner(h);
+            Native.RECT wr,fr;
+            if(!Native.GetWindowRect(h,out wr)) { Native.ShowWindow(h,Native.SW_MINIMIZE);return; }
+            if(Native.DwmGetWindowAttribute(h,9,out fr,16)!=0)fr=wr;
+            Shot s;
+            if(!shots.TryGetValue(h,out s) || s.Pid!=pid || !Near(wr,s.Window,3) ||
+                (DateTime.UtcNow-s.At).TotalMilliseconds>2400)s=null;
+            // Never wait for PrintWindow on click. A missing picture uses DWM.
+            Transfer(h,pid,s==null?null:s.Image,Dip(fr),false);
+        }
 
-        // Out of the Dock: the picture kept from when it minimized pours back out (Genie backwards), and the real
-        // window takes its place at the end. (Windows won't keep a restored window off screen to picture it fresh.)
         public static void Restore(IntPtr h)
         {
+            if(WindowFx.Reverse(h))return;
+            uint pid=Owner(h);
+            if(!Minimizing || !Native.IsIconic(h) || pid==myPid || !WindowFx.Prepare()){Native.Activate(h);return;}
+            var p=new PLACEMENT { length=Marshal.SizeOf(typeof(PLACEMENT)) };
+            if(!GetWindowPlacement(h,ref p)){ Native.Activate(h);return; }
             Shot s;
-            uint pid; Native.GetWindowThreadProcessId(h, out pid);
-            if (!Minimizing || !Native.IsIconic(h) || pid == myPid || WindowFx.Busy || !shots.TryGetValue(h, out s)) { Native.Activate(h); return; }
-            var p = new PLACEMENT { length = Marshal.SizeOf(typeof(PLACEMENT)) };
-            if (!GetWindowPlacement(h, ref p)) { Native.Activate(h); return; }
-            var target = Visible(p, h);
-            // Where its visible frame will be once it's back (the picture's invisible borders taken off).
-            int l = s.Frame.Left - s.Window.Left, tp = s.Frame.Top - s.Window.Top, r = s.Window.Right - s.Frame.Right, b = s.Window.Bottom - s.Frame.Bottom;
-            var to = (p.flags & 2) != 0 ? target : new Native.RECT { Left = target.Left + l, Top = target.Top + tp, Right = target.Right - r, Bottom = target.Bottom - b };
-            var frame = Dip(to);
-            ours.Add(h);
-            WindowFx.Minimize(s.Image, frame, IconFor(h, frame), true, Settings.MinimizeEffect == 0, null, () => { Native.Activate(h); Later(500, () => ours.Remove(h)); }, () => !Native.IsIconic(h) && Native.IsWindowVisible(h));
+            if(!shots.TryGetValue(h,out s) || s.Pid!=pid)s=null;
+            var to=Visible(p,h);
+            if(s!=null && (p.flags&2)==0)
+            {
+                to.Left+=s.Frame.Left-s.Window.Left;to.Top+=s.Frame.Top-s.Window.Top;
+                to.Right+=s.Frame.Right-s.Window.Right;to.Bottom+=s.Frame.Bottom-s.Window.Bottom;
+            }
+            if(to.Right<=to.Left || to.Bottom<=to.Top){ Native.Activate(h);return; }
+            Transfer(h,pid,s==null?null:s.Image,Dip(to),true);
         }
 
         // ---------- closing ----------
@@ -256,22 +291,24 @@ namespace OpenDock
         static void OnGone(IntPtr h)
         {
             Shot s;
-            if (!Closing || ours.Contains(h) || !shots.TryGetValue(h, out s)) return;
+            if (!shots.TryGetValue(h,out s)) return;
+            // A hide during minimize is not a close. Keep the frame for Restore.
+            bool exists=Native.IsWindow(h);
+            if (exists && (Native.IsIconic(h) || Native.IsWindowVisible(h) || ours.Contains(h))) return;
             shots.Remove(h);
-            // Only a close you just reached for (the picture is fresh), never a window that's being minimized.
-            if ((DateTime.UtcNow - s.At).TotalSeconds > 4 || Native.IsIconic(h) || WindowFx.Busy) return;
-            if (Native.IsWindow(h) && Native.IsWindowVisible(h)) return;   // a child hid, not the window
-            // ...and the pointer is on its close button corner (a browser tab dragged back in also "closes" a window).
-            Native.POINT c; double d = App.Dpi;
-            if (!Native.GetCursorPos(out c) || c.X < s.Frame.Right - 160 * d || c.X > s.Frame.Right + 4 || c.Y < s.Frame.Top - 4 || c.Y > s.Frame.Top + 56 * d) return;
+            if (!Closing || ours.Contains(h) || (exists && s.Pid!=Owner(h))) return;
+            bool requested=requestedClose==h && (DateTime.UtcNow-requestedAt).TotalMilliseconds<900;
+            if (requestedClose==h) requestedClose=IntPtr.Zero;
+            if ((DateTime.UtcNow-s.At).TotalSeconds>4) return;
+            if (!requested)
+            {
+                Native.POINT c; double d=App.Dpi;
+                if (!Native.GetCursorPos(out c) || c.X<s.Frame.Right-160*d || c.X>s.Frame.Right+4 ||
+                    c.Y<s.Frame.Top-4 || c.Y>s.Frame.Top+56*d) return;
+            }
+            if (!WindowFx.Prepare()) return;
             WindowFx.Close(s.Image, Dip(s.Frame));
         }
 
-        static void Later(int ms, Action a)
-        {
-            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
-            t.Tick += delegate { t.Stop(); a(); };
-            t.Start();
-        }
     }
 }

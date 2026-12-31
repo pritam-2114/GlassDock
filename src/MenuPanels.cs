@@ -24,7 +24,16 @@ namespace OpenDock
             instance.ToggleFrom(from);
         }
 
-        static Sys.WifiState last;   // the previous scan, shown at once while a new one runs
+        // Build the initial placeholder at idle. No window is shown and no radio is queried.
+        internal static void Warm()
+        {
+            if (instance != null) return;
+            instance = new WifiPanel();
+            instance.Build();
+        }
+
+        Sys.WifiState displayed;
+        Sys.WifiState last;   // the previous scan, shown at once while a new one runs
         readonly Switch2 power = new Switch2();
         string asking, joining;      // the network whose password row is open / that we're joining
         bool scanning;
@@ -38,24 +47,64 @@ namespace OpenDock
             };
         }
 
-        protected override void Prepare() { asking = null; Build(); }
-
-        protected override void Refresh()
+        protected override void Prepare()
         {
-            Radios.Load(() => { power.Set(Radios.On(RadioKind.WiFi), false); power.IsEnabled = Radios.Has(RadioKind.WiFi); });
-            Rescan();
+            if (asking == null && tiles.Count != 0 && displayed == last && radioOff == IsOff()) return;
+            asking = null;
+            Build();
         }
 
-        void Rescan()
+        bool radioOff;
+        protected override void Refresh()
+        {
+            power.IsEnabled = Radios.Has(RadioKind.WiFi);
+            power.Set(Radios.On(RadioKind.WiFi), false);
+        }
+
+        protected override void OnPanelShown()
+        {
+            Rescan();
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (!IsVisible) return;
+                Radios.Load(() =>
+                {
+                    if (!IsVisible) return;
+                    if (asking == null && radioOff != IsOff()) Relayout(Build);
+                    else Refresh();
+                });
+            }));
+        }
+
+        static bool IsOff() { return Radios.Has(RadioKind.WiFi) && !Radios.On(RadioKind.WiFi); }
+
+        internal static bool SameNetworks(Sys.WifiState a, Sys.WifiState b)
+        {
+            if (a == null || b == null || a.HasAdapter != b.HasAdapter || a.Connected != b.Connected ||
+                a.Ssid != b.Ssid || a.Error != b.Error || a.Nets.Count != b.Nets.Count) return false;
+            for (int i = 0; i < a.Nets.Count; i++)
+            {
+                var x = a.Nets[i]; var y = b.Nets[i];
+                if (x.Ssid != y.Ssid || x.Known != y.Known || x.Profile != y.Profile ||
+                    x.Secure != y.Secure || x.Signal != y.Signal) return false;
+            }
+            return true;
+        }
+
+        async void Rescan()
         {
             if (scanning) return;
             scanning = true;
-            Task.Run(() => Sys.Wifi()).ContinueWith(t =>
+            try
             {
-                scanning = false;
-                if (t.Exception == null) last = t.Result;
-                if (IsVisible) Relayout(Build);
-            }, TaskScheduler.FromCurrentSynchronizationContext());
+                var result = await Task.Run(() => Sys.Wifi());
+                if (SameNetworks(last, result)) return;
+                last = result;
+                // An in-flight scan must never destroy a password being entered.
+                if (IsVisible && asking == null) Relayout(Build);
+            }
+            catch (Exception ex) { App.Log(ex); }
+            finally { scanning = false; }
         }
 
         void Build()
@@ -74,10 +123,11 @@ namespace OpenDock
             y += 50 + G;
 
             var list = new StackPanel { Margin = new Thickness(6, 8, 6, 8) };
-            var s = last;
+            radioOff = IsOff();
+            var s = displayed = last;
             if (s == null) list.Children.Add(Note("Looking for networks…"));
             else if (!s.HasAdapter) list.Children.Add(Note("This PC has no Wi-Fi adapter."));
-            else if (Radios.Has(RadioKind.WiFi) && !Radios.On(RadioKind.WiFi)) list.Children.Add(Note("Wi-Fi is off."));
+            else if (radioOff) list.Children.Add(Note("Wi-Fi is off."));
             else
             {
                 if (s.Connected)
@@ -131,7 +181,7 @@ namespace OpenDock
         {
             asking = null; joining = n.Ssid;
             Relayout(Build);
-            Task.Run(() => Sys.WifiConnect(n, password)).ContinueWith(_ => Later(2500, () => { joining = null; Rescan(); }), TaskScheduler.FromCurrentSynchronizationContext());
+            Task.Run(() => Sys.WifiConnect(n, password)).ContinueWith(_ => Later(2500, () => { joining = null; Relayout(Build); Rescan(); }), TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         FrameworkElement PasswordRow(Sys.WifiNet n)

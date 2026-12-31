@@ -870,12 +870,13 @@ namespace OpenDock
         {
             if (WindowLights.On)
             {
-                var own = new WindowLights(WindowLights.Diameter, new[] { 0, 1, 2 });
+                var own = new WindowLights(WindowLights.Diameter, WindowLights.Order);
                 own.Show(true, Theme.Dark, false, false, 0);
                 own.Row.Disable(Atlas.Light.Minimize, true); own.Row.Disable(Atlas.Light.FullScreen, true);
                 own.Press += which => { if (which == 0) Close(); };
                 WindowChrome.SetIsHitTestVisibleInChrome(own, true);
-                Canvas.SetLeft(own, 8); Canvas.SetTop(own, 8);
+                if (Settings.MacTop) Canvas.SetLeft(own, 10); else Canvas.SetRight(own, 10);
+                Canvas.SetTop(own, 10);
                 page.Children.Add(own);
                 return;
             }

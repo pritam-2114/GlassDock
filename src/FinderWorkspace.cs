@@ -27,6 +27,23 @@ namespace OpenDock
             var owner=host??this;
             return owner.tabs.Concat(owner.splitPane==null?new FinderWindow[0]:new[]{owner.splitPane}).Select(f=>f.path).Where(p=>p!=null&&p!=AppsLocation).Distinct().ToList();
         }
+        internal static void OpenTrash()
+        {
+            foreach(var owner in App.Finders.ToArray()){
+                if(owner.host!=null || owner.workspaceClosing || !owner.IsVisible)continue;
+                var pane=owner.tabs.FirstOrDefault(p=>!p.paneClosed && p.path==TrashPath);
+                if(pane==null && owner.splitPane!=null && owner.splitPane.path==TrashPath)pane=owner.splitPane;
+                if(pane==null)continue;
+                if(pane!=owner.splitPane)owner.primaryPane=pane;
+                owner.activePane=pane;
+                pane.filter.Clear();
+                pane.Load();
+                Native.Activate(new System.Windows.Interop.WindowInteropHelper(owner).Handle);
+                return;
+            }
+            App.NewFinder(TrashPath);
+        }
+
         void InitWorkspace()
         {
             tabs.Add(this); activePane=primaryPane=this;

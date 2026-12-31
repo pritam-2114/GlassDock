@@ -226,7 +226,7 @@ namespace OpenDock
             var pill = new Border { Child = row, CornerRadius = new CornerRadius(16), Margin = new Thickness(24),
                 Background = new SolidColorBrush(Color.FromArgb(215, 30, 30, 34)), BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255)),
                 Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 6, Direction = 270, Opacity = 0.4 } };
-            Content = pill;
+            Content = pill; GlassRim.Panel(pill);
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
             Closed += delegate { if (open == this) open = null; };
             Loaded += delegate

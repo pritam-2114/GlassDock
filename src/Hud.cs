@@ -205,7 +205,7 @@ namespace OpenDock
             var layers = new Grid();
             layers.Children.Add(sheen); layers.Children.Add(row);
             card.Child = layers;
-            Content = card;
+            Content = card; GlassRim.Panel(card);
             life.Tick += delegate { life.Stop(); Leave(); };
             SourceInitialized += delegate
             {

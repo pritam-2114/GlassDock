@@ -97,13 +97,13 @@ namespace OpenDock
             // Glass tints for windows and menus (laid over the blurred backdrop, so they must let it through).
             r["WinGlass"] = Tint(Liquid.Own ? (Dark ? "#4D1E1E1E" : "#47FFFFFF") : Dark ? "#991E1E1E" : "#8CFFFFFF");   // (Lee's glass is dark or light by itself: half the tint reads as well)
             r["Card"] = B(Dark ? "#4D3A3A3C" : "#B3FFFFFF");   // grouped rows in System Settings
-            r["MenuGlass"] = Tint(Dark ? "#8C2B2B2D" : "#80F6F6F6");
-            r["DockSheen"] = Fade("#00FFFFFF", "#00FFFFFF", 0.18);   // no sheen (reflection)
+            r["MenuGlass"] = Tint(Dark ? "#8C30323C" : "#80F6F6F6");
+            r["DockSheen"] = Fade("#38FFFFFF", "#00FFFFFF", 0.36);
             // Finder's macOS 26 pieces: the floating sidebar and the glass capsules in the toolbar.
             r["SidePane"] = Tint(Dark ? "#8C323236" : "#B8FAFAFC");
             r["SidePaneEdge"] = B(Dark ? "#26FFFFFF" : "#14000000");
             r["Capsule"] = Tint(Dark ? "#8C3A3A3E" : "#D9FFFFFF");
-            r["CapsuleEdge"] = B(Dark ? "#1FFFFFFF" : "#0F000000");
+            r["CapsuleEdge"] = Fade(Dark ? "#86FFFFFF" : "#C0FFFFFF", Dark ? "#30C4E4FF" : "#442A4760", 0.85);
             shownAccent = AccentKey;
             if (shownAccent.Length > 0)
             {
@@ -126,6 +126,29 @@ namespace OpenDock
 
   <DropShadowEffect x:Key='MenuShadow' BlurRadius='22' ShadowDepth='6' Direction='270' Opacity='0.35'/>
 
+  <Style x:Key='TrayRow' TargetType='Button'>
+    <Setter Property='Foreground' Value='{DynamicResource MenuFg}'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='HorizontalContentAlignment' Value='Stretch'/>
+    <Setter Property='Template'>
+      <Setter.Value><ControlTemplate TargetType='Button'>
+        <Border CornerRadius='6' Padding='8,5' Background='{TemplateBinding Background}'>
+          <ContentPresenter VerticalAlignment='Center' TextBlock.Foreground='{TemplateBinding Foreground}'/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'>
+            <Setter Property='Background' Value='{DynamicResource Accent}'/><Setter Property='Foreground' Value='White'/>
+          </Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter Property='Background' Value='{DynamicResource SelBg}'/></Trigger>
+          <Trigger Property='Tag' Value='TrayMenuOpen'>
+            <Setter Property='Background' Value='{DynamicResource Accent}'/><Setter Property='Foreground' Value='White'/>
+          </Trigger>
+          <Trigger Property='IsPressed' Value='True'><Setter Property='Opacity' Value='0.75'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value>
+    </Setter>
+  </Style>
+
   <Style TargetType='ContextMenu'>
     <Setter Property='OverridesDefaultStyle' Value='True'/>
     <Setter Property='HasDropShadow' Value='False'/>
@@ -136,14 +159,14 @@ namespace OpenDock
         <ControlTemplate TargetType='ContextMenu'>
           <Border x:Name='Bd' Margin='12,6,12,18' Background='{DynamicResource MenuBg}' BorderBrush='{DynamicResource MenuBorder}' BorderThickness='1' CornerRadius='10' Padding='5' MinWidth='210' Effect='{StaticResource MenuShadow}' RenderTransformOrigin='0.5,0'>
             <Border.RenderTransform><ScaleTransform/></Border.RenderTransform>
-            <StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Cycle'/>
+            <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' Focusable='False'>
+              <StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Cycle'/>
+            </ScrollViewer>
           </Border>
           <ControlTemplate.Triggers>
             <EventTrigger RoutedEvent='ContextMenu.Opened'>
               <BeginStoryboard><Storyboard>
-                <DoubleAnimation Storyboard.TargetName='Bd' Storyboard.TargetProperty='Opacity' From='0' To='1' Duration='0:0:0.13'/>
-                <DoubleAnimation Storyboard.TargetName='Bd' Storyboard.TargetProperty='RenderTransform.ScaleX' From='0.94' To='1' Duration='0:0:0.24'><DoubleAnimation.EasingFunction><BackEase EasingMode='EaseOut' Amplitude='0.3'/></DoubleAnimation.EasingFunction></DoubleAnimation>
-                <DoubleAnimation Storyboard.TargetName='Bd' Storyboard.TargetProperty='RenderTransform.ScaleY' From='0.94' To='1' Duration='0:0:0.24'><DoubleAnimation.EasingFunction><BackEase EasingMode='EaseOut' Amplitude='0.3'/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                <DoubleAnimation Storyboard.TargetName='Bd' Storyboard.TargetProperty='Opacity' From='0.65' To='1' Duration='0:0:0.09'/>
               </Storyboard></BeginStoryboard>
             </EventTrigger>
           </ControlTemplate.Triggers>
@@ -178,7 +201,7 @@ namespace OpenDock
               <ContentPresenter Grid.Column='1' ContentSource='Header' RecognizesAccessKey='True' VerticalAlignment='Center'/>
               <TextBlock x:Name='Gesture' Grid.Column='2' Text='{TemplateBinding InputGestureText}' Margin='28,0,0,0' Foreground='{DynamicResource MenuFgDim}' VerticalAlignment='Center'/>
               <Path x:Name='Arrow' Grid.Column='3' Visibility='Collapsed' Data='M0,0 L4,4 L0,8' Stroke='{TemplateBinding Foreground}' StrokeThickness='1.5' HorizontalAlignment='Right' VerticalAlignment='Center'/>
-              <Popup x:Name='PART_Popup' Placement='Right' HorizontalOffset='-6' VerticalOffset='-12' AllowsTransparency='True' Focusable='False' PopupAnimation='Fade'
+              <Popup x:Name='PART_Popup' Placement='Right' HorizontalOffset='-6' VerticalOffset='-12' AllowsTransparency='True' Focusable='False' PopupAnimation='None'
                      IsOpen='{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}'>
                 <Border Margin='12,6,12,18' Background='{DynamicResource MenuBg}' BorderBrush='{DynamicResource MenuBorder}' BorderThickness='1' CornerRadius='10' Padding='5' MinWidth='190' Effect='{StaticResource MenuShadow}'>
                   <StackPanel IsItemsHost='True'/>
@@ -208,10 +231,10 @@ namespace OpenDock
       <Setter.Value>
         <ControlTemplate TargetType='MenuItem'>
           <Grid>
-            <Border x:Name='Bd' CornerRadius='5' Padding='10,2' Margin='0,3' Background='Transparent'>
+            <Border x:Name='Bd' CornerRadius='5' Padding='{DynamicResource BarHeaderPadding}' Margin='{DynamicResource BarHeaderMargin}' Background='Transparent'>
               <ContentPresenter ContentSource='Header' VerticalAlignment='Center' TextBlock.Foreground='{TemplateBinding Foreground}'/>
             </Border>
-            <Popup x:Name='PART_Popup' Placement='Bottom' HorizontalOffset='-12' VerticalOffset='-2' AllowsTransparency='True' Focusable='False' PopupAnimation='Fade'
+            <Popup x:Name='PART_Popup' Placement='Bottom' HorizontalOffset='-12' VerticalOffset='-2' AllowsTransparency='True' Focusable='False' PopupAnimation='None'
                    IsOpen='{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}'>
               <Border Margin='12,6,12,18' Background='{DynamicResource MenuBg}' BorderBrush='{DynamicResource MenuBorder}' BorderThickness='1' CornerRadius='10' Padding='5' MinWidth='230' Effect='{StaticResource MenuShadow}'>
                 <StackPanel IsItemsHost='True'/>

@@ -15,6 +15,29 @@ namespace OpenDock
         public bool Light;
         public long Hash;
 
+        // The exposed strip must be flat across each row. Reject text, dividers
+        // and icons instead of extending them across the entire button group.
+        internal static byte[] EdgeRows(byte[] strip,int width,int height)
+        {
+            if(width<4 || height<6 || strip.Length!=width*height*4)return null;
+            var rows=new byte[height*4];
+            for(int y=0;y<height;y++){
+                for(int ch=0;ch<3;ch++){
+                    int sum=0,lo=255,hi=0;
+                    for(int x=0;x<width;x++){
+                        int value=strip[(y*width+x)*4+ch];
+                        sum+=value;lo=Math.Min(lo,value);hi=Math.Max(hi,value);
+                    }
+                    if(hi-lo>12)return null;
+                    int avg=(sum+width/2)/width;
+                    if(y>1 && y<height-2 && Math.Abs(avg-rows[(y-1)*4+ch])>12)return null;
+                    rows[y*4+ch]=(byte)avg;
+                }
+                rows[y*4+3]=255;
+            }
+            return rows;
+        }
+
         // edgeTop / edgeRight: the picture reaches the window's top / right edge, so its outline is in it and is kept.
         public static TitleBarPicture Clean(byte[] px, int W, int H, bool edgeTop, bool edgeRight, bool black)
         {
@@ -65,7 +88,7 @@ namespace OpenDock
                         }
                     int i = r * stride + c * 4;
                     // the window's outline along the top and right edge and its rounded corner stay exactly as captured
-                    bool edge = (edgeTop && r < 2) || (edgeRight && c >= W - 3);
+                    bool edge = (edgeTop && r == 0) || (edgeRight && c == W - 1);
                     if (near && !edge) { px[i] = p.Rows[r * 4]; px[i + 1] = p.Rows[r * 4 + 1]; px[i + 2] = p.Rows[r * 4 + 2]; }
                     px[i + 3] = 255;
                     hash = hash * 31 + (px[i] | px[i + 1] << 8 | px[i + 2] << 16);

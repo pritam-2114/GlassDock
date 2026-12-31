@@ -34,7 +34,7 @@ namespace OpenDock
         public static bool FinderGallery = false;     // Finder's Gallery view (a big preview over a strip)
         public static int IconRevision = 0;
         public static bool IncludePreviewUpdates = true;
-        public static bool UpdateBanner = true;    // a notification when GlassDock finds a newer release on GitHub
+        public static bool UpdateBanner = false;    // a notification when GlassDock finds a newer release on GitHub
         public static string UpdateNotified = "";  // the release it last told you about (each is announced once)
         public static bool SetupDone = false;      // Mac Setup has been applied
         public static bool SetupOffered = false;   // the one-time "Make Windows feel like a Mac" notification was shown
@@ -42,6 +42,7 @@ namespace OpenDock
         public static int MagnifySize = 100;
         public static bool Magnify = true;
         public static bool AutoHide = false;
+        public static bool KeepOnDesktop = false;
         public static bool HideTaskbar = true;
         public static bool ShowMenuBar = true;
         public static bool Spotlight = true;       // Alt+Space search; off gives the key back to Windows
@@ -311,38 +312,25 @@ namespace OpenDock
             hidden = true;
         }
 
-        // Explorer occasionally re-shows the taskbar (after the auto-hide switch, Start menu, etc.).
-        static DateTime pausedUntil;
-
-        // The real Windows tray: Win+B focuses the notification area, Enter opens the hidden-icons flyout.
-        // Clicking icons there does exactly what the apps intend (their own menus), even with the taskbar hidden.
-        public static void OpenTrayFlyout()
+        // Handle shell show events immediately, without polling every mouse movement.
+        public static void OnShow(IntPtr window)
         {
-            pausedUntil = DateTime.Now.AddSeconds(20);
-            foreach (var b in Bars()) Native.ShowWindow(b, Native.SW_SHOWNOACTIVATE);
-            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-            int step = 0;
-            t.Tick += delegate
-            {
-                if (step++ == 0) Native.SendKeys(0x5B, 0x42);   // Win+B
-                else { t.Stop(); Native.SendKeys(0x0D); }       // Enter
-            };
-            t.Start();
+            if (!hidden || !Settings.HideTaskbar) return;
+            string cls = Native.ClassName(window);
+            if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                Native.ShowWindow(window, Native.SW_HIDE);
         }
 
         public static void Enforce()
         {
-            if (!hidden || DateTime.Now < pausedUntil) return;
+            if (!hidden || !Settings.HideTaskbar) return;
             foreach (var b in Bars()) if (Native.IsWindowVisible(b)) Native.ShowWindow(b, Native.SW_HIDE);
         }
 
-        // On quit: the taskbar comes back as auto-hide only, so it stays out of sight at the next sign-in
-        // (before OpenDock starts) yet is still reachable at the screen edge while OpenDock isn't running.
+        // Release the taskbar with the original auto-hide state on quit.
         public static void Release()
         {
-            if (!hidden) return;
-            ShowAgain();
-            hidden = false;
+            Restore();
         }
 
         // (also for a GlassDock that didn't hide it itself: the one that did has stopped)
@@ -352,6 +340,7 @@ namespace OpenDock
         public static void Restore()
         {
             if (!hidden && Settings.TaskbarStateToRestore < 0) return;
+            hidden = false;
             foreach (var b in Bars()) Native.ShowWindow(b, Native.SW_SHOW);
             if (Settings.TaskbarStateToRestore >= 0) SetState(Settings.TaskbarStateToRestore);
             Settings.TaskbarStateToRestore = -1;
@@ -386,6 +375,31 @@ namespace OpenDock
         [STAThread]
         static void Main(string[] args)
         {
+            if(args.Contains("--taskbar-status")){
+                var bar=Native.FindWindow("Shell_TrayWnd",null);
+                var data=new Native.APPBARDATA{cbSize=Marshal.SizeOf(typeof(Native.APPBARDATA)),hWnd=bar};
+                File.WriteAllText(Path.Combine(Settings.DataDir,"taskbar-status.txt"),
+                    "found="+(bar!=IntPtr.Zero)+" visible="+Native.IsWindowVisible(bar)+" state="+(int)Native.AppBar(Native.ABM_GETSTATE,ref data));
+                return;
+            }
+            if(args.Contains("--original-wallpaper")){
+                string original=File.ReadAllText(Path.Combine(Settings.DataDir,"original-wallpaper.txt")).Trim();
+                if(File.Exists(original)) Sys.SetWallpaper(original);
+                return;
+            }
+            if(args.Contains("--apply-wallpaper")){
+                string art=Path.Combine(Settings.DataDir,"Wallpapers","liquid-dark.jpg");
+                if(File.Exists(art)) Sys.SetWallpaper(art);
+                return;
+            }
+            if(args.Contains("--restore-shell")){
+                using(var check=new Mutex(false,OneInstance)){
+                    bool available;
+                    try{available=check.WaitOne(0);}catch(AbandonedMutexException){available=true;}
+                    if(available){Settings.Load();Taskbar.Restore();CustomDesktop.RestoreWindows();return;}
+                }
+                args=new[]{"--quit"};
+            }
             if (args.Contains("--recover")) { Recover(); return; }
             bool first;
             using (var mutex = new Mutex(true, OneInstance, out first))
@@ -402,6 +416,8 @@ namespace OpenDock
                     // "GlassDock.exe --snapshot-dock" asks the running copy to save a picture of its Dock as drawn
                     // (screenshots can't see it: Live glass keeps it out of screen capture).
                     if (host != IntPtr.Zero && args.Contains("--snapshot-dock")) Native.PostMessage(host, Native.RegisterWindowMessage("OpenDockSnapshot"), IntPtr.Zero, IntPtr.Zero);
+                    if (host != IntPtr.Zero && args.Contains("--snapshot-menu")) Native.PostMessage(host, Native.RegisterWindowMessage("GlassDockMenuPreview"), IntPtr.Zero, IntPtr.Zero);
+                    if (host != IntPtr.Zero && args.Contains("--controls-status")) Native.PostMessage(host, Native.RegisterWindowMessage("GlassDockControlsStatus"), IntPtr.Zero, IntPtr.Zero);
                     // "GlassDock.exe --open <folder>" (Finder as the default file manager) opens it in the running copy's Finder
                     var openReq = FinderDefault.Requested(args);
                     if (openReq != null) FinderDefault.Forward(host, openReq);   // (no running copy that answers: Explorer opens it)
@@ -535,7 +551,7 @@ namespace OpenDock
 
         static void PutBackSaved()
         {
-            if (Settings.HideTaskbar) PutBack("Taskbar", Taskbar.ShowAgain);
+            PutBack("Taskbar", Taskbar.Restore);
             PutBack("Focus", FocusMode.Suspend);
             PutBack("Windows' pop-ups", WindowsBanners.Recover);
             PutBack("Stage Manager", StageManager.Recover);
@@ -590,6 +606,8 @@ namespace OpenDock
             uint taskbarCreated = Native.RegisterWindowMessage("TaskbarCreated");
             uint shellHook = Native.RegisterWindowMessage("SHELLHOOK");
             uint snapshot = Native.RegisterWindowMessage("OpenDockSnapshot");
+            uint menuPreview = Native.RegisterWindowMessage("GlassDockMenuPreview");
+            uint controlsStatus = Native.RegisterWindowMessage("GlassDockControlsStatus");
             uint lightsDump = Native.RegisterWindowMessage("OpenDockLightsDump");
             uint hudDemo = Native.RegisterWindowMessage("OpenDockHudDemo");
             uint profile = Native.RegisterWindowMessage("OpenDockProfile");
@@ -599,6 +617,7 @@ namespace OpenDock
             uint macRestore = Native.RegisterWindowMessage("OpenDockMacRestore");
             msgWindow.AddHook((IntPtr h, int m, IntPtr w, IntPtr l, ref bool handled) =>
             {
+                if (m == Native.WM_HOTKEY && (int)w == 8472) { handled = true; Quit(); return IntPtr.Zero; }
                 if (m == Native.WM_HOTKEY && (int)w == 1 && !LockScreen.Active) ToggleSpotlight();
                 if (m == Native.WM_HOTKEY && Hotkeys.Handle((int)w)) handled = true;
                 if (m == shellHook && (int)w.ToInt64() == 0x8006 /* HSHELL_FLASH */ && WindowFlashed != null) WindowFlashed(l);
@@ -611,6 +630,8 @@ namespace OpenDock
                 if (m == profile) { handled = true; Profiler.Run(uiThread); }   // (for diagnosing: what the UI thread spends its time on, into prof.txt)
                 if (m == hudDemo) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(Hud.Demo), DispatcherPriority.Background); }   // (for diagnosing: shows the pill and saves a picture of it)
                 if (m == snapshot) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(SnapshotDocks), DispatcherPriority.Background); }
+                if (m == menuPreview) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(SnapshotMenu), DispatcherPriority.Background); }
+                if (m == controlsStatus) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(TrafficLights.Report), DispatcherPriority.Background); }
                 if (m == taskbarCreated) Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
                 {
                     if (Settings.HideTaskbar) Taskbar.Hide();
@@ -620,6 +641,7 @@ namespace OpenDock
                 return IntPtr.Zero;
             });
             Native.RegisterShellHookWindow(msgWindow.Handle);
+            if(!Native.RegisterHotKey(msgWindow.Handle,8472,0x4003,0x7b)) Log("Ctrl+Alt+F12 unavailable");
             SyncSpotlightKey();
             Settings.Changed += SyncSpotlightKey;
             Hotkeys.Host = msgWindow.Handle;
@@ -642,7 +664,7 @@ namespace OpenDock
                 OthersChanged(h);
                 QueueRefresh();
             }, 0);  // include our own windows so the menu bar can show "Finder"
-            Native.WinEventProc onWindow = (hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0) { QueueRefresh(); OthersChanged(h); } };
+            Native.WinEventProc onWindow = (hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0) { if(ev==0x8002)Taskbar.OnShow(h); QueueRefresh(); OthersChanged(h); } };
             Hook(0x8001, 0x8003, onWindow);  // destroy / show / hide
             Hook(0x8017, 0x8018, onWindow);  // cloaked / uncloaked (Store apps)
             Hook(0x800C, 0x800C, onWindow);  // title change
@@ -656,7 +678,7 @@ namespace OpenDock
             // Window events above keep the list current; the full re-scan is only a safety net.
             int ticks = 0;
             var slow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            slow.Tick += delegate { if (++ticks % 5 == 0) RefreshWindows(); foreach (var dock in Docks) dock.OnFullScreen(true); Taskbar.Enforce(); };
+            slow.Tick += delegate { if (++ticks % 5 == 0) RefreshWindows(); else foreach (var dock in Docks) dock.OnFullScreen(true); Taskbar.Enforce(); };
             slow.Start();
             RefreshWindows();
             Safe("Living icons", Living.Start);
@@ -672,17 +694,19 @@ namespace OpenDock
             Safe("Stage Manager", StageManager.Start);
             Safe("Traffic lights", TrafficLights.Start);
             Safe("Window corners", WindowCorners.Start);
-            Safe("Capture guard", CaptureGuard.Start);
+            if(Settings.LiveGlass) Safe("Capture guard", CaptureGuard.Start);
             Safe("Finder as default", FinderDefault.Start);
             if (pendingOpen != null) { var folder = pendingOpen; pendingOpen = null; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => FinderDefault.Open(folder)), DispatcherPriority.ApplicationIdle); }
             Safe("Recent windows", RecentArrange.Start);
-            Safe("Update notifications", Updater.Watch);
-            Safe("Mac Setup offer", MacSetup.Offer);
+            // This build is maintained locally, with opt-in manual updates.
             var warm = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             warm.Tick += delegate { warm.Stop(); WindowFx.Warm(); };
             warm.Start();
             Safe("Widgets", Widgets.Start);
             LastForeground = Native.GetForegroundWindow();
+            Safe("Active menu", () => MenuBar.OnForeground(LastForeground));
+            Taskbar.Enforce();
+            Dispatcher.CurrentDispatcher.BeginInvoke(new Action(Taskbar.Enforce), DispatcherPriority.ApplicationIdle);
         }
 
         // Keep a window per connected monitor. Closing a removed dock also releases its appbar and timers.
@@ -811,10 +835,34 @@ namespace OpenDock
             Application.Current.Shutdown();
         }
 
+        static void SnapshotMenu()
+        {
+            try
+            {
+                if (MenuBar == null || !MenuBar.IsVisible) return;
+                var size = new Rect(0, 0, MenuBar.ActualWidth, MenuBar.ActualHeight);
+                var preview = new DrawingVisual();
+                using (var draw = preview.RenderOpen())
+                {
+                    var light = MenuBar.Foreground != Brushes.White;
+                    draw.DrawRectangle(new SolidColorBrush(light ? Color.FromRgb(223,229,242) : Color.FromRgb(36,27,63)), null, size);
+                }
+                var bitmap = new RenderTargetBitmap((int)Math.Round(size.Width * Dpi), (int)Math.Round(size.Height * Dpi),
+                    96 * Dpi, 96 * Dpi, PixelFormats.Pbgra32);
+                bitmap.Render(preview);
+                bitmap.Render(MenuBar);
+                var png = new PngBitmapEncoder();
+                png.Frames.Add(BitmapFrame.Create(bitmap));
+                using (var fs = File.Create(Path.Combine(Settings.DataDir, "menu-preview.png"))) png.Save(fs);
+            }
+            catch (Exception ex) { Log(ex); }
+        }
+
         // Saves each Dock exactly as it's drawn right now (glass, icons, dots) to dock-snapshot[-N].png in the data
         // folder, at twice the screen's pixel size, with a transparent background around the pane.
         static void SnapshotDocks()
         {
+            File.WriteAllLines(Path.Combine(Settings.DataDir, "dock-status.txt"), Docks.Select(d => d.DockStatus()));
             int n = 0;
             foreach (var dock in Docks.ToList())
             {

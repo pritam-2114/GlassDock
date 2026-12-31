@@ -99,6 +99,13 @@ namespace OpenDock
         [StructLayout(LayoutKind.Sequential)]
         struct MEMORYSTATUSEX { public uint dwLength, dwMemoryLoad; public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; }
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
+
+        internal static string PhysicalMemoryPercent()
+        {
+            var m=new MEMORYSTATUSEX {dwLength=(uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX))};
+            if(!GlobalMemoryStatusEx(ref m) || m.ullTotalPhys==0) return null;
+            return (100.0*(m.ullTotalPhys-m.ullAvailPhys)/m.ullTotalPhys).ToString("F1")+"%";
+        }
         [DllImport("kernel32.dll")] static extern bool GetPhysicallyInstalledSystemMemory(out ulong kb);
 
         static bool Junk(string s) { return string.IsNullOrWhiteSpace(s) || s.IndexOf("System", StringComparison.OrdinalIgnoreCase) >= 0 || s.IndexOf("Default", StringComparison.OrdinalIgnoreCase) >= 0 || s.Contains("O.E.M") || s.Contains("To be filled"); }

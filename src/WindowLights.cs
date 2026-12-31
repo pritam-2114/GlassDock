@@ -13,7 +13,8 @@ namespace OpenDock
     {
         public static bool On = true;   // false: the round beads GlassDock drew before these
 
-        public const double Diameter = 14;   // as on a Mac
+        public const double Diameter = 12;
+        public static int[] Order { get { return Settings.MacTop ? new[] { 0, 1, 2 } : new[] { 1, 2, 0 }; } }
         public readonly Atlas.LightsControl Row = new Atlas.LightsControl();
         public event Action<int> Press;      // 0 close, 1 minimize, 2 the green one
         public event Action Tiles, Finger;   // held or rested on green; touched by a finger or pen

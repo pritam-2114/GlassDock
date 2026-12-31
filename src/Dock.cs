@@ -22,6 +22,7 @@ namespace OpenDock
         public string Kind = "app";               // app, internal, finder, launchpad, stack, trash, sep
         public string Name, Target, IconPath, RunKey;
         public bool Pinned;
+        public IntPtr LastHidden;
         public readonly HashSet<string> Keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<WinInfo> Wins = new List<WinInfo>();
         public Border Root; public Image Img; public Ellipse Dot;
@@ -30,6 +31,8 @@ namespace OpenDock
         public double TintAt = -1;                 // where along the Dock its colour was picked (wallpaper-coloured icons)
         public Image Lens; public Rect LensAt; public int LensVersion = -1;   // Clear icons: the backdrop bent by the icon's glass
         public readonly ScaleTransform Scale = new ScaleTransform(1, 1);
+        public readonly TranslateTransform Rise = new TranslateTransform();
+        public double Lift;
         // P = presence (0..1, grows/shrinks the slot), X = smoothed resting centre, CX/S = magnified centre/scale.
         public double P, PWant = 1, X = double.NaN, CX, S = 1, DotA, BounceT0 = -1, BounceStop;
         public double PFrom, PTarget = -1, PT0, GoneAt = -1;   // presence tween + grace period after the last window closes
@@ -96,6 +99,8 @@ namespace OpenDock
         string look=IconLook.Key;
         bool closed, pinsNeedRefresh, repairingPlacement;
         readonly DispatcherTimer trashTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        readonly DispatcherTimer hoverWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(48) };
+        Point restPoint;
         readonly Canvas canvas = new Canvas(), layer = new Canvas();
         readonly Image wall = new Image { Stretch = Stretch.Fill };
         readonly RectangleGeometry wallClip = new RectangleGeometry();
@@ -108,19 +113,31 @@ namespace OpenDock
         readonly TextBlock labelText = new TextBlock { FontSize = 13, FontFamily = Theme.Font, MaxWidth = 180, TextTrimming = TextTrimming.CharacterEllipsis };
         readonly Rectangle edge = new Rectangle { Fill = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), Height = 2 };
         readonly List<DockItem> items = new List<DockItem>();
+        internal bool TaskManagerPinned { get { return items.Any(i=>i.Pinned && Launcher.IsTaskManager(i.Target)); } }
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly GhostWindow ghost = new GhostWindow();
-        const double Gap = 0;   // space between dock and screen edge
+        const double Gap = 5;   // space between dock and screen edge
         const double WindowGap = 0;   // extra room kept between the Dock and a maximized window above it (the space the Dock reserves)
         double slot, magSlot, bgH, H, W, last, dt, mag, hide, labelA, hoverLeftAt, bgL, bgR, bgTop;
         bool looping, hovering, menuOpen, dropActive, dragOut, trashFull, tiles;
+        bool hasWindow, fullScreen;
+        internal string DockStatus()
+        {
+            return string.Format("auto={0} desktopOverride={1} app={2} fullscreen={3} hiddenFraction={4:F2} hover={5} edge={6} topmost={7} bottomReserved={8:F0} gap={9}",
+                Settings.AutoHide, Settings.KeepOnDesktop, hasWindow, fullScreen, hide, hovering,
+                edge.IsVisible, Topmost, MonitorBounds.Bottom - MonitorWorkArea.Bottom, Gap)
+                + " menuHeight=" + (App.MenuBar == null ? 0 : App.MenuBar.ActualHeight)
+                + " topReserved=" + (MonitorWorkArea.Top - MonitorBounds.Top);
+        }
         DockItem press, drag, labelItem, dropHot, trash;
         Point pressAt;
         StackWindow stack;
         ContextMenu openMenu;
         readonly PreviewWindow preview = new PreviewWindow();
-        DockItem hoverItem, lastHot;
-        double hoverSince;
+        DockItem hoverItem, lastHot, suppressPreview;
+        int dragOrigin;
+        double hoverSince, focusX=double.NaN;
+        bool preparedHover, switchingPreview;
         DispatcherTimer grace;
         int position;
         Rect monitor, reserved;
@@ -142,6 +159,7 @@ namespace OpenDock
             ShowInTaskbar = false; Topmost = true; ResizeMode = ResizeMode.NoResize; ShowActivated = false;
             AllowDrop = true;
             RenderOptions.SetBitmapScalingMode(canvas, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(layer,BitmapScalingMode.Linear);
             wall.Clip = wallClip;
             label.Child = labelText;
             label.SetResourceReference(Border.BackgroundProperty, "Bubble");
@@ -153,13 +171,25 @@ namespace OpenDock
             sheen.SetResourceReference(Border.BackgroundProperty, "DockSheen");
             bg.Child = sheen;
             canvas.Children.Add(wall); canvas.Children.Add(lensImg); canvas.Children.Add(outline); canvas.Children.Add(bg); canvas.Children.Add(layer); canvas.Children.Add(label); canvas.Children.Add(edge);
-            Content = canvas;
+            Content = canvas; GlassRim.Dock(bg);
 
             MouseEventHandler enter = delegate { App.Dock = this; hovering = true; StartLoop(); };
-            bg.MouseEnter += enter; edge.MouseEnter += enter;
+            bg.MouseEnter += enter;
+            edge.MouseEnter += delegate { App.Dock = this; hovering = true; BringToFront(); StartLoop(); };
+            // Pointer events resume animation immediately. A lightweight cursor check
+            // also catches departures through the gap under the dock or into a popup.
+            PreviewMouseMove += delegate {
+                if (!hovering && !menuOpen && drag==null) { App.Dock=this; hovering=true; }
+                if (hovering && !looping) StartLoop();
+            };
+            MouseLeave += delegate { if (hovering) StartLoop(); };
+            hoverWatch.Tick += delegate {
+                if (closed || !IsVisible) { hoverWatch.Stop(); return; }
+                if (CursorPos()!=restPoint || (!hovering && !preview.MouseInside)) StartLoop();
+            };
             bg.MouseRightButtonUp += (s, e) => { var cm = new ContextMenu(); DockOptions(cm); OpenMenu(cm, bg, true); e.Handled = true; };
             DragEnter += OnDragOver; DragOver += OnDragOver; Drop += OnDrop;
-            DragLeave += delegate { dropActive = false; SetDropHot(null); springItem = null; };
+            DragLeave += delegate { dropActive = false; SetDropHot(null); springItem = null; StartLoop(); };
 
             SourceInitialized += delegate
             {
@@ -178,6 +208,7 @@ namespace OpenDock
             AddFixed("sep", "");
             AddFixed("stack", "Downloads");
             trash = AddFixed("trash", "Trash");
+            UpdateTrash();
             tiles = Settings.IconTiles;
 
             App.WindowsChanged += Sync;
@@ -190,16 +221,24 @@ namespace OpenDock
             health.Tick += delegate { CheckGlass(); };
             health.Start();
             App.ScreenChanged += Wake;
-            wall.Source = Wallpaper.Blurred;
+            wall.Source = Settings.LiveGlass?null:Wallpaper.Blurred;
+            Glass.ModeChanged+=ConfigureBackdrop;
+            Theme.Changed+=ConfigureBackdrop;
             Settings.Changed += OnSettings;
             Theme.Changed += ReloadIcons;
+            trashTimer.Interval = TimeSpan.FromSeconds(5);
             trashTimer.Tick += delegate { UpdateTrash(); };
+            Launcher.TrashChanged += UpdateTrash;
             trashTimer.Start();
             Closed += delegate
             {
                 closed = true;
+                Glass.ModeChanged-=ConfigureBackdrop;
+                Theme.Changed-=ConfigureBackdrop;
                 if (Bar != null) Bar.Remove();
                 CompositionTarget.Rendering -= Frame; looping = false;
+                hoverWatch.Stop();
+                Launcher.TrashChanged -= UpdateTrash;
                 glassTimer.Stop(); trashTimer.Stop(); health.Stop(); App.ScreenChanged -= Wake; if (grace != null) grace.Stop();
                 App.WindowsChanged -= Sync; App.WindowFlashed -= OnFlash; App.ForegroundChanged -= OnForeground;
                 Apps.Changed -= OnAppsLoaded; Wallpaper.Changed -= OnWallpaper; Settings.Changed -= OnSettings; Theme.Changed -= ReloadIcons;
@@ -221,10 +260,25 @@ namespace OpenDock
             OnFullScreen(true);
         }
 
+        void ConfigureBackdrop()
+        {
+            if(closed || !IsInitialized)return;
+            live=Glass.Exclude(new WindowInteropHelper(this).Handle);
+            glassSum=0;
+            if(!live && Settings.LiveGlass)bg.Background=Glass.Translucent((Brush)FindResource("DockTint"),130);
+            else bg.SetResourceReference(Border.BackgroundProperty,"DockTint");
+            if(live)glassTimer.Start();
+            else {
+                glassTimer.Stop();
+                lensImg.Visibility=Visibility.Collapsed;capPx=null;
+                wall.Source=Settings.LiveGlass?null:Wallpaper.Blurred;
+            }
+        }
+
         void OnWallpaper()
         {
             if (IconLook.FromWallpaper && look != IconLook.Key) { look = IconLook.Key; Restyle(); }   // new wallpaper, new colours
-            if (!live) { wall.Source = Wallpaper.Blurred; StartLoop(); }
+            if (!live && !Settings.LiveGlass) { wall.Source = Wallpaper.Blurred; StartLoop(); }
         }
         void OnSettings()
         {
@@ -244,9 +298,7 @@ namespace OpenDock
             preview.Close2();
             if (stack != null && stack.IsVisible) stack.Dismiss();
             if (openMenu != null) openMenu.IsOpen = false;
-            live = Glass.Exclude(new WindowInteropHelper(this).Handle);
-            glassSum = 0;
-            if (live) glassTimer.Start(); else { glassTimer.Stop(); wall.Source = Wallpaper.Blurred; }
+            ConfigureBackdrop();
             slot = Math.Max(36, Math.Min(96, Settings.IconSize));
             magSlot = Settings.Magnify ? Math.Max(Settings.MagnifySize, slot) : slot;
             bgH = Math.Round(slot + 12);
@@ -365,7 +417,8 @@ namespace OpenDock
 
         void RefreshGlass()
         {
-            if (capturing || !IsVisible || hide > 0.99 || bgR <= bgL) return;
+            if (!IsVisible || hide > 0.99) { glassTimer.Stop(); return; }
+            if (capturing || bgR <= bgL) return;
             double d = App.Dpi, x0 = Math.Max(0, Math.Floor(bgL - magSlot)), x1 = Math.Min(W, Math.Ceiling(bgR + magSlot)), y0 = Math.Max(0, Math.Floor(bgTop - 8));
             var area = Physical(new Rect(x0, y0, Math.Max(1, x1 - x0), Math.Max(1, H - y0)));
             int sx = (int)Math.Round((Left + area.Left) * d), sy = (int)Math.Round((Top + area.Top) * d), sw = (int)Math.Round(area.Width * d), sh = (int)Math.Round(area.Height * d);
@@ -381,7 +434,7 @@ namespace OpenDock
             }).ContinueWith(t =>
             {
                 capturing = false;
-                if (closed || t.IsFaulted) return;
+                if (closed || !live || Glass.Lifted || t.IsFaulted) return;
                 var shot = t.Result.Item1;
                 // Nothing changed: check a little less often (down to 25 times a second); a change brings back 60 a second.
                 if (shot == null) { glassTimer.Interval = TimeSpan.FromMilliseconds(DateTime.UtcNow < burstUntil ? GlassFrameMs : Math.Min(GlassIdleMs, glassTimer.Interval.TotalMilliseconds * 1.5)); return; }
@@ -492,16 +545,21 @@ namespace OpenDock
                 try { Bar.Remove(); Place(); }
                 finally { repairingPlacement=false; }
             }
-            bool covered = Windows.FullscreenOn(Screen);
-            if (covered && IsVisible)
+            bool covered = Windows.FullscreenOn(Screen, out hasWindow);
+            if (covered && !fullScreen)
             {
                 preview.Close2();
                 if (stack != null && stack.IsVisible) stack.Dismiss();
                 if (openMenu != null) openMenu.IsOpen = false;
+                if (Settings.AutoHide) BringToFront();
             }
-            Visibility = covered ? Visibility.Hidden : Visibility.Visible;
-            if (!covered) StartLoop();
-            if (App.MenuBar != null && Settings.ShowMenuBar && Screen.Device == DisplayLayout.Selected.Device) App.MenuBar.Visibility = Visibility;
+            fullScreen = covered;
+            // Leave the transparent edge reachable over full-screen apps.
+            Visibility = covered && !Settings.AutoHide ? Visibility.Hidden : Visibility.Visible;
+            if (IsVisible && (!Settings.AutoHide || hide<1 || hovering ||
+                (Settings.KeepOnDesktop && !hasWindow))) StartLoop();
+            if (App.MenuBar != null && Settings.ShowMenuBar && Screen.Device == DisplayLayout.Selected.Device)
+                App.MenuBar.Visibility = covered ? Visibility.Hidden : Visibility.Visible;
             if (Screen.Device == DisplayLayout.Selected.Device) Island.SetCovered(covered);
         }
 
@@ -530,7 +588,8 @@ namespace OpenDock
 
         DockItem Add(DockItem it, int index)
         {
-            it.Root = new Border { Background = new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)), RenderTransform = it.Scale, RenderTransformOrigin = new Point(0.5, 1) };
+            it.Root = new Border { Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), RenderTransform = it.Scale,
+                RenderTransformOrigin = position==1 ? new Point(0,.5) : position==2 ? new Point(1,.5) : new Point(.5,1) };
             if (it.IsSep)
             {
                 var line = new Rectangle { Width = 1, VerticalAlignment = VerticalAlignment.Center };
@@ -541,17 +600,24 @@ namespace OpenDock
             else
             {
                 it.Img = new Image();
-                var face=new Grid(); face.Children.Add(it.Img);
+                var face=new Grid { RenderTransform=it.Rise }; face.Children.Add(it.Img);
                 it.BadgeText=new TextBlock { Foreground=Brushes.White,FontSize=10,FontWeight=FontWeights.SemiBold,Margin=new Thickness(4,0,4,0) };
                 it.Badge=new Border { Child=it.BadgeText,Background=Theme.B("#E33A46"),CornerRadius=new CornerRadius(7),HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,MinWidth=16,Visibility=Visibility.Collapsed,IsHitTestVisible=false };
                 face.Children.Add(it.Badge); it.Root.Child = face;
                 it.Dot = new Ellipse { Width = 4, Height = 4, Opacity = 0, IsHitTestVisible = false };
                 it.Dot.SetResourceReference(Shape.FillProperty, "Fg");
                 layer.Children.Add(it.Dot);
-                it.Root.MouseLeftButtonDown += (s, e) => { press = it; pressAt = Logical(e.GetPosition(this)); it.Root.CaptureMouse(); it.Img.Opacity = 0.65; e.Handled = true; };
+                it.Root.MouseLeftButtonDown += (s,e)=>{
+                    if(!it.Root.CaptureMouse()) return;
+                    press=it; pressAt=Logical(e.GetPosition(this));
+                    suppressPreview=it; preview.Close2();
+                    it.Img.Opacity=0.65; e.Handled=true;
+                };
+                it.Root.LostMouseCapture+=delegate { if(press==it) CancelPress(it); };
                 it.Root.MouseMove += (s, e) =>
                 {
                     if (press != it) return;
+                    if(e.LeftButton!=MouseButtonState.Pressed){ CancelPress(it); return; }
                     var p = Logical(e.GetPosition(this));
                     if (drag == null && (p - pressAt).Length > 6 && (it.Kind == "app" || it.Kind == "shelf")) BeginDrag(it);
                     if (drag == it) DragMove(p);
@@ -562,7 +628,8 @@ namespace OpenDock
                     press = null;
                     it.Root.ReleaseMouseCapture();
                     it.Img.Opacity = 1;
-                    if (drag == it) EndDrag(Logical(e.GetPosition(this))); else Click(it);
+                    if (drag == it) EndDrag(Logical(e.GetPosition(this)));
+                    else if(it.Root.IsMouseOver || new Rect(it.Root.RenderSize).Contains(e.GetPosition(it.Root))) Click(it);
                 };
                 it.Root.MouseRightButtonUp += (s, e) => { preview.Close2(); ShowMenu(it); e.Handled = true; };
                 it.Root.MouseUp += (s, e) => { if (e.ChangedButton == MouseButton.Middle) { OpenNew(it); e.Handled = true; } };
@@ -579,6 +646,7 @@ namespace OpenDock
         void SizeRoot(DockItem it)
         {
             if (slot == 0) return;
+            if(press!=null && !press.Root.IsMouseCaptured) CancelPress(press);
             if (it.IsSep) { it.Root.Width = slot * 0.34; it.Root.Height = slot * 0.62; ((Rectangle)it.Root.Child).Height = slot * 0.62; }
             else it.Root.Width = it.Root.Height = slot;
         }
@@ -597,7 +665,7 @@ namespace OpenDock
                 case "launchpad": set(Art.Launchpad); break;
                 case "stack": set(Art.Downloads); break;
                 case "shelf": set(Art.Shelf); break;
-                case "trash": trashFull = Launcher.TrashFull(); set(Art.Trash(trashFull)); break;
+                case "trash": set(Art.Trash(trashFull)); UpdateTrash(); break;
                 case "internal": set(it.RunKey == "opendock:settings" ? Art.Settings : Art.Computer); break;
                 default: Icons.Get(it.IconPath, true, set); break;
             }
@@ -629,12 +697,21 @@ namespace OpenDock
                 if (Math.Abs(TintPos(it) - it.TintAt) > 1e-6) LoadIcon(it);
         }
 
-        void UpdateTrash()
+        bool checkingTrash;
+        async void UpdateTrash()
         {
-            bool full = Launcher.TrashFull();
-            if (full == trashFull) return;
-            trashFull = full;
-            LoadIcon(trash);
+            if (checkingTrash || closed || trash==null) return;
+            checkingTrash = true;
+            try {
+                var count=await System.Threading.Tasks.Task.Run(()=>Launcher.TrashCount());
+                if (closed || count<0) return;
+                trash.Name=count==0 ? "Trash" : "Trash ("+count.ToString("N0")+")";
+                if ((count>0)==trashFull) return;
+                trashFull=count>0;
+                if(CustomIcons.Get(trash.IconKey)==null)
+                    trash.Img.Source=IconLook.Apply(Art.Trash(trashFull),TintPos(trash));
+            } catch(Exception ex){App.Log(ex);}
+            finally {checkingTrash=false;}
         }
 
         public void Pin(AppEntry a)
@@ -755,6 +832,8 @@ namespace OpenDock
                 if (!it.Pinned && it.PWant == 1 && it.Wins.Count == 0) WaitThenSync();
                 if (it.BounceT0 >= 0 && it.Wins.Count > 0 && !it.Attention) it.BounceStop = Math.Min(it.BounceStop, now);   // launched: stop bouncing
             }
+            if (preview.IsVisible && preview.Item!=null)
+                preview.SyncWindows(WindowsOf(preview.Item));
             RefreshBadges(); StartLoop();
         }
 
@@ -839,37 +918,61 @@ namespace OpenDock
             return it.Kind == "app" || it.Kind == "internal" || it.Kind == "shelf" ? it.Wins.Select(w => w.Hwnd).ToList() : null;
         }
 
-        // Hover a running app for a moment and its windows' live previews appear; moving to another running app
-        // switches them instantly (taskbar behaviour).
+        // Wait for a deliberate hover. Passing across a row of running apps
+        // should not start a full-window capture or rebuild a preview for each one.
         bool UpdatePreview(DockItem hot, double now, double iconBase)
         {
-            var wins = hot == null || dropActive || menuOpen || drag != null ? null : WindowsOf(hot);
-            var target = wins != null && wins.Count > 0 ? hot : null;
-            if (target != hoverItem) { hoverItem = target; hoverSince = now; }
+            // Avoid building lists of handles on every render tick while hovering.
+            if(hot!=suppressPreview && press==null) suppressPreview=null;
+            var target = hot != null && hot!=suppressPreview && hot.Running && !dropActive &&
+                         !menuOpen && drag==null && press==null ? hot : null;
+            if (target != hoverItem)
+            {
+                hoverItem=target; hoverSince=now; preparedHover=false;
+                switchingPreview=target!=null && preview.IsVisible && preview.Item!=target;
+                if(switchingPreview)preview.Close2();
+            }
             if (target != null)
             {
-                if (preview.Item != target && (preview.IsVisible || now - hoverSince > 0.55))
-                    preview.ShowFor(target, wins, target.Img.Source, ScreenPoint(new Point(target.CX, iconBase - slot * target.S)), position, MonitorWorkArea);
+                double dwell=now-hoverSince;
+                if(!preparedHover && dwell>=.12)
+                {
+                    preparedHover=true;
+                    if(target.Kind=="app" && target.Wins.Count==1 && target.Wins[0].Hwnd==Native.GetForegroundWindow())
+                        AppEffects.Anticipate(target.Wins[0].Hwnd);
+                }
+                if (preview.Item != target && dwell >= (switchingPreview ? .18 : .55))
+                {
+                    var wins=WindowsOf(target);
+                    if(wins==null || wins.Count==0) return false;
+                    preview.ShowFor(target, wins, target.Img.Source, ScreenPoint(new Point(target.CX, iconBase - slot * target.S - target.Lift)), position, MonitorWorkArea);
+                }
                 return preview.Item != target;   // keep the loop running until it's shown
             }
-            if (preview.IsVisible && !preview.MouseInside) preview.MaybeHide();
+            if (preview.IsVisible && !preview.MouseInside)
+            {
+                if(hot!=null && hot!=preview.Item)preview.Close2();
+                else preview.MaybeHide();
+            }
             return false;
         }
 
         void Click(DockItem it)
         {
             preview.Close2();
+            if (string.Equals(it.Target,Tray.PhoneExe,StringComparison.OrdinalIgnoreCase) && it.Wins.Count==0 && Tray.PhoneRunning()) { Tray.ShowPhone(); return; }
+            if (it.Wins.Count==0 && Launcher.IsTaskManager(it.Target)) { Launcher.TaskManager(); return; }
             if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 && (it.Kind == "app" || it.Kind == "finder")) { OpenNew(it); return; }
             switch (it.Kind)
             {
                 case "finder":
                     if (App.Finders.Count == 0) App.NewFinder();
-                    else foreach (var f in App.Finders.ToList()) { if (f.WindowState == WindowState.Minimized) f.WindowState = WindowState.Normal; f.Activate(); }
+                    else FocusWindows(it, App.Finders.Select(f=>new WinInfo{Hwnd=new WindowInteropHelper(f).Handle,InternalKind="finder"}).ToList());
                     break;
                 case "launchpad": App.ToggleLaunchpad(); break;
                 case "shelf": ShelfWindow.Open(); break;
                 case "stack": ToggleStack(it); break;
-                case "trash": App.NewFinder(FinderWindow.TrashPath); break;
+                case "trash": FinderWindow.OpenTrash(); break;
                 case "internal": if (it.Wins.Count > 0) FocusApp(it); break;
                 default:
                     if (it.Wins.Count == 0) Launch(it, null);
@@ -881,32 +984,44 @@ namespace OpenDock
         void Launch(DockItem it, string args, string[] files = null)
         {
             if (Directory.Exists(it.Target)) { App.NewFinder(it.Target); return; }
-            if (files != null) Launcher.OpenFiles(it.Target, files); else Launcher.Open(it.Target, args);
+            string target=it.Target;
+            Action launch=()=>{ if (files != null) Launcher.OpenFiles(target, files); else Launcher.Open(target, args); };
             if (Settings.Bounce && it.Wins.Count == 0)
             {
                 it.BounceT0 = clock.Elapsed.TotalSeconds;
                 it.BounceStop = it.BounceT0 + 10;
                 StartLoop();
+                // Give the first bounce a render pass before starting the shell operation.
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded,launch);
             }
+            else launch();
         }
 
         static void FocusApp(DockItem it)
         {
-            var fg = Native.GetForegroundWindow();
-            if (it.Wins.Any(w => w.Hwnd == fg && !Native.IsIconic(w.Hwnd)))   // a minimized window can still be "foreground"; that should restore, not minimize
+            FocusWindows(it,it.Wins);
+        }
+
+        static void FocusWindows(DockItem it,List<WinInfo> windows)
+        {
+            if(windows.Any(w=>WindowFx.Reverse(w.Hwnd)))return;
+            // Remember the window the user just sent to this icon. An app
+            // with two windows can put its sibling in front on minimize.
+            var previous=windows.FirstOrDefault(w=>w.Hwnd==it.LastHidden && Native.IsIconic(w.Hwnd));
+            var fg=Native.GetForegroundWindow();
+            var front=windows.FirstOrDefault(w=>w.Hwnd==fg && !Native.IsIconic(w.Hwnd));
+            if(previous==null && front!=null)
             {
-                // The window you're in pours into the icon (Genie); the app's others just go.
-                var front = it.Wins.FirstOrDefault(w => w.Hwnd == fg) ?? it.Wins[0];
-                foreach (var w in it.Wins) if (w != front) Native.ShowWindow(w.Hwnd, Native.SW_MINIMIZE);
-                if (front.InternalKind != null) MinimizeOurs(front.Hwnd); else AppEffects.Minimize(front.Hwnd);
+                it.LastHidden=front.Hwnd;
+                if(front.InternalKind!=null)MinimizeOurs(front.Hwnd);
+                else AppEffects.Minimize(front.Hwnd);
                 return;
             }
-            if (it.Wins.All(w => Native.IsIconic(w.Hwnd)))
-            {
-                for (int i = it.Wins.Count - 1; i > 0; i--) Native.ShowWindow(it.Wins[i].Hwnd, Native.SW_SHOWNOACTIVATE);
-                if (it.Wins[0].InternalKind == null) { AppEffects.Restore(it.Wins[0].Hwnd); return; }   // the Genie, backwards
-            }
-            Native.Activate(it.Wins[0].Hwnd);
+            var target=previous ?? windows.FirstOrDefault(w=>Native.IsWindow(w.Hwnd));
+            it.LastHidden=IntPtr.Zero;
+            if(target==null)return;
+            if(target.InternalKind==null && Native.IsIconic(target.Hwnd))AppEffects.Restore(target.Hwnd);
+            else Native.Activate(target.Hwnd);
         }
 
         static void MinimizeOurs(IntPtr h)
@@ -936,10 +1051,12 @@ namespace OpenDock
         {
             cm.Items.Add(Item(Settings.Magnify ? "Turn Magnification Off" : "Turn Magnification On", () => { Settings.Magnify = !Settings.Magnify; Settings.Apply(); }));
             cm.Items.Add(Item(Settings.AutoHide ? "Turn Hiding Off" : "Turn Hiding On", () => { Settings.AutoHide = !Settings.AutoHide; Settings.Apply(); }));
+            if (Settings.AutoHide) cm.Items.Add(Item(Settings.KeepOnDesktop ? "Hide on Desktop Too" : "Keep Visible on Desktop", () => { Settings.KeepOnDesktop = !Settings.KeepOnDesktop; Settings.Apply(); }));
             cm.Items.Add(new Separator());
             cm.Items.Add(Item("Shelf…", ShelfWindow.Open));
             cm.Items.Add(Item("Desktop Scenes & Dock Studio…", ()=>App.OpenSettings("Workspace")));
-            cm.Items.Add(Item("Task Manager", () => Launcher.Shell("taskmgr.exe")));
+            cm.Items.Add(Item("Background Apps", () => { if(App.MenuBar!=null) App.MenuBar.ShowBackgroundApps(); }));
+            cm.Items.Add(Item("Task Manager", Launcher.TaskManager));
             cm.Items.Add(Item("Dock Settings…", () => App.OpenSettings("Desktop & Dock")));
         }
 
@@ -959,7 +1076,7 @@ namespace OpenDock
             {
                 case "internal":
                     cm.Items.Add(Item("Hide", () => { foreach (var w in it.Wins) Native.ShowWindow(w.Hwnd, Native.SW_MINIMIZE); }));
-                    cm.Items.Add(Item("Close Windows", () => { foreach (var w in it.Wins) Native.PostMessage(w.Hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }));
+                    cm.Items.Add(Item("Close Windows", () => { foreach (var w in it.Wins) Native.RequestClose(w.Hwnd); }));
                     break;
                 case "app":
                     if (it.Wins.Count == 0) cm.Items.Add(Item("Open", () => Launch(it, null)));
@@ -978,7 +1095,7 @@ namespace OpenDock
                         cm.Items.Add(new Separator());
                         cm.Items.Add(Item("Show All Windows", () => MissionControl.Toggle(it.Wins[0].Hwnd)));
                         cm.Items.Add(Item("Hide", () => { foreach (var w in it.Wins) Native.ShowWindow(w.Hwnd, Native.SW_MINIMIZE); }));
-                        cm.Items.Add(Item("Quit", () => { foreach (var w in it.Wins) Native.PostMessage(w.Hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }));
+                        cm.Items.Add(Item("Quit", () => { foreach (var w in it.Wins) Native.RequestClose(w.Hwnd); }));
                     }
                     break;
                 case "finder":
@@ -998,11 +1115,15 @@ namespace OpenDock
                     cm.Items.Add(Item("Open in Finder", () => App.NewFinder(Launcher.Downloads)));
                     break;
                 case "trash":
-                    cm.Items.Add(Item("Open", () => App.NewFinder(FinderWindow.TrashPath)));
+                    cm.Items.Add(Item("Open Trash", FinderWindow.OpenTrash));
+                    cm.Items.Add(Item("Open Windows Recycle Bin", Launcher.OpenBin));
                     cm.Items.Add(new Separator());
-                    cm.Items.Add(Item("Empty Trash", () => { Native.SHEmptyRecycleBin(IntPtr.Zero, null, 0); UpdateTrash(); }, trashFull));
+                    cm.Items.Add(Item("Empty Trash…", () => Dispatcher.BeginInvoke(new Action(()=>Launcher.EmptyBin(null,null)), DispatcherPriority.ApplicationIdle)));
                     break;
             }
+            cm.Items.Add(new Separator());
+            cm.Items.Add(Item("Background Apps", () => { if(App.MenuBar!=null) App.MenuBar.ShowBackgroundApps(); }));
+            cm.Items.Add(Item("Task Manager", Launcher.TaskManager));
             OpenMenu(cm, it.Root, false);
         }
 
@@ -1028,8 +1149,34 @@ namespace OpenDock
 
         // ---------- drag to reorder / remove ----------
 
+        // Capture can be lost to Alt+Tab, a modal dialog or a display change.
+        // An interrupted drag must never save an unfinished pin change.
+        internal static void RestoreDrag(List<DockItem> items,DockItem item,int origin)
+        {
+            if(!items.Remove(item)) return;
+            int sep=items.FindIndex(i=>i.IsSep);
+            items.Insert(Math.Min(Math.Max(0,origin),sep<0?items.Count:sep),item);
+            item.PWant=item.Pinned || item.Kind=="shelf" || item.Wins.Count>0 ? 1 : 0;
+        }
+
+        void CancelPress(DockItem it)
+        {
+            press=null;
+            if(it.Root.IsMouseCaptured) it.Root.ReleaseMouseCapture();
+            it.Img.Opacity=1;
+            if(drag==it)
+            {
+                drag=null;dragOut=false;
+                RestoreDrag(items,it,dragOrigin);
+                if(!closed) ghost.Hide();
+                if(pinsNeedRefresh && !closed) RefreshPins();
+            }
+            StartLoop();
+        }
+
         void BeginDrag(DockItem it)
         {
+            dragOrigin=items.IndexOf(it);
             drag = it;
             ghost.Begin(it.Img.Source, slot);
             StartLoop();
@@ -1106,6 +1253,8 @@ namespace OpenDock
             if (it != springItem) { springItem = it; springSince = DateTime.Now; springDone = false; return; }
             if (it == null || springDone || (DateTime.Now - springSince).TotalSeconds < 0.6) return;
             springDone = true;
+            if (string.Equals(it.Target, Tray.PhoneExe, StringComparison.OrdinalIgnoreCase) && it.Wins.Count==0 && Tray.PhoneRunning())
+            { Tray.ShowPhone(); return; }
             if (it.Kind == "finder")
             {
                 foreach (var f in App.Finders.ToList()) { if (f.WindowState == WindowState.Minimized) f.WindowState = WindowState.Normal; f.Activate(); }
@@ -1132,7 +1281,7 @@ namespace OpenDock
 
         void OnDrop(object s, DragEventArgs e)
         {
-            dropActive = false;
+            dropActive = false; springItem=null; StartLoop();
             var files = e.Data.GetData(DataFormats.FileDrop) as string[];
             var p = Logical(e.GetPosition(this));
             var it = HitItem(p);
@@ -1154,6 +1303,12 @@ namespace OpenDock
             else if (it.Kind == "trash") { Launcher.Recycle(files); UpdateTrash(); }
             else if (it.Kind == "shelf") { foreach(var file in files) Shelf.Add("file",file); ShelfWindow.Open(); }
             else if (it.Kind == "finder") foreach (var f in files) App.ShowInFinder(f);
+            else if(string.Equals(it.Target,Tray.PhoneExe,StringComparison.OrdinalIgnoreCase))
+            {
+                if(!Tray.PhoneRunning()) Launcher.OpenFiles(it.Target,files);
+                else if(!FileDrag.OfferToPhone(files))
+                    Sheet.Tell(null,"iPhone Connect","Drop the files on the mirrored screen instead.");
+            }
             // Shift+drop on an app with several windows picks a window: the files are copied (clipboard + Shelf) and
             // that window comes forward, ready to paste. A plain drop opens the files with the app, as always.
             else if (it.Kind == "app" && it.Wins.Count>1 && (Keyboard.Modifiers & ModifierKeys.Shift) != 0)
@@ -1180,8 +1335,9 @@ namespace OpenDock
         void StartLoop()
         {
             if (closed || looping) return;
+            hoverWatch.Stop();
             looping = true;
-            last = clock.Elapsed.TotalSeconds;
+            last = clock.Elapsed.TotalSeconds - 1.0/120;
             CompositionTarget.Rendering += Frame;
         }
 
@@ -1201,15 +1357,6 @@ namespace OpenDock
             double e = t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2;
             it.P = t >= 1 ? it.PWant : it.PFrom + (it.PWant - it.PFrom) * e;
             return true;
-        }
-
-        static double Bump(double u, double r) { return u >= r ? 0 : 0.5 * (1 + Math.Cos(Math.PI * u / r)); }
-
-        // Integral of Bump: how far an icon at distance d gets pushed sideways, so the icon under the cursor stays put.
-        static double Shift(double d, double r)
-        {
-            double u = Math.Min(Math.Abs(d), r);
-            return Math.Sign(d) * 0.5 * (u + r / Math.PI * Math.Sin(Math.PI * u / r));
         }
 
         double BaseW(DockItem i) { return (i.IsSep ? slot * 0.34 : slot) * i.P; }
@@ -1232,15 +1379,31 @@ namespace OpenDock
             // tell, and it's the costliest part of a frame); the frame after everything stops redoes them exactly.
             lensTol = hovering || prevBusy ? 1.2 : 0.3;
 
-            double A = (magSlot / slot - 1) * mag, R = slot * 2.6;
+            double A = (magSlot / slot - 1) * mag;
             if (hovering && drag == null && !menuOpen && !dropActive)
             {
-                double top = bgTop - slot * A - 6;
-                if (m.X < bgL - 2 || m.X > bgR + 2 || m.Y < top || m.Y > H + 1) { hovering = false; hoverLeftAt = now; }
+                if (!DockMotion.InReach(m.X, m.Y, W, H, bgL, bgR, bgH + Gap + slot * A + DockMotion.Lift(slot*A) + 6))
+                { hovering = false; hoverLeftAt = now; }
             }
-            bool engaged = hovering || drag != null || menuOpen || dropActive || (stack != null && stack.IsVisible);
-            busy |= Approach(ref mag, (hovering || dropActive) && drag == null && !menuOpen && Settings.Magnify ? 1 : 0, 16);
-            busy |= Approach(ref hide, Settings.AutoHide && !engaged && now - hoverLeftAt > 0.35 ? 1 : 0, 11);
+            bool engaged = hovering || drag != null || menuOpen || dropActive || (stack != null && stack.IsVisible) || preview.MouseInside;
+            bool magnifying=(hovering || dropActive) && drag==null && !menuOpen && Settings.Magnify;
+            busy |= Approach(ref mag, magnifying ? 1 : 0, magnifying ? 25 : 20);
+            // On exit, let the wave recede where it was. A jump to another
+            // app must not make the swell race to the far end of the dock.
+            if(magnifying && press==null)
+            {
+                focusX=DockMotion.Follow(focusX,m.X,dt);
+                busy |= focusX!=m.X;
+            }
+            else if(mag==0)focusX=double.NaN;
+            bool waiting;
+            bool conceal = DockMotion.Conceal(Settings.AutoHide, Settings.KeepOnDesktop, hasWindow, engaged, now - hoverLeftAt, out waiting);
+            busy |= waiting;
+            busy |= Approach(ref hide, conceal ? 1 : 0, conceal ? 18 : 23);
+            if(live && !glassTimer.IsEnabled && IsVisible && hide<=0.99)
+            {
+                Wake(); glassTimer.Start();
+            }
             edge.Visibility = Settings.AutoHide && hide > 0.5 ? Visibility.Visible : Visibility.Collapsed;
 
             for (int i = items.Count - 1; i >= 0; i--)
@@ -1274,14 +1437,19 @@ namespace OpenDock
                 x += BaseW(it) + sp * it.P;
             }
 
-            A = (magSlot / slot - 1) * mag;
+            double R=2.28*(slot+sp);
+            double wave=double.IsNaN(focusX)?m.X:focusX;
+            A=(magSlot-slot)*mag/(2*DockMotion.Spread(slot/2,R));
             double mx = m.X, hideY = hide * (bgH + Gap + 10);
             double bottom = H - Gap + hideY, iconBase = bottom - 6, pad = Math.Round(slot * 0.09);
             double L = items.Min(i => i.X - BaseW(i) / 2), Rr = items.Max(i => i.X + BaseW(i) / 2);
             // A dock that already reaches the edges can't magnify past them: the swell is limited to the room left,
             // and the whole row slides inward so the end you're pointing at stays on screen.
+            // Keep the first and last icons fully expanded as the pointer
+            // crosses the outer half of either target.
+            wave=Math.Max(L+slot/2,Math.Min(Rr-slot/2,wave));
             const double inset = 4;
-            double gL = Shift(L - mx, R), gR = Shift(Rr - mx, R), room = W - 2 * inset - (Rr - L + 2 * pad);
+            double gL = DockMotion.Spread(L - wave, R), gR = DockMotion.Spread(Rr - wave, R), room = W - 2 * inset - (Rr - L + 2 * pad);
             if (A > 0 && gR - gL > 0.001 && A * (gR - gL) > room) A = Math.Max(0, room / (gR - gL));
             bgL = L + A * gL - pad;
             bgR = Rr + A * gR + pad;
@@ -1304,8 +1472,8 @@ namespace OpenDock
 
             foreach (var it in items)
             {
-                it.S = 1 + A * Bump(Math.Abs(it.X - mx), R);
-                it.CX = it.X + A * Shift(it.X - mx, R) + slide;
+                DockMotion.Project(it.X,BaseW(it),wave,R,A,out it.CX,out it.S);
+                it.CX+=slide;
                 if (it.IsSep)
                 {
                     it.Root.Opacity = it.P;
@@ -1324,18 +1492,24 @@ namespace OpenDock
                     if (t >= cycles * period) it.BounceT0 = -1;
                     else { double ph = (t % period) / period; bounce = slot * 0.55 * 4 * ph * (1 - ph); busy = true; }
                 }
+                // Lift only the artwork. The underlying button remains
+                // clickable all the way down to its original baseline.
+                it.Lift=DockMotion.Lift(slot*(it.S-1));
+                double lift=it.Lift/it.S;
+                it.Rise.X=position==1?lift:position==2?-lift:0;
+                it.Rise.Y=position==0?-lift:0;
                 it.Scale.ScaleX = it.Scale.ScaleY = it.S * it.P;
                 it.Root.Opacity = it == drag ? 0 : 1;
                 SetRect(it.Root, new Rect(it.CX - slot / 2, iconBase - slot - bounce, slot, slot));
-                LensIcon(it, it.S * it.P, bounce, iconBase);
+                LensIcon(it, it.S * it.P, bounce+it.Lift, iconBase);
                 busy |= Approach(ref it.DotA, Settings.Indicators && it.Running ? 1 : 0, 6);
                 it.Dot.Opacity = it.DotA * it.P * 0.85;
                 SetRect(it.Dot, new Rect(it.CX - 2, bottom - 6.5, 4, 4));
             }
 
             DockItem hot = null;
-            if (hovering && drag == null && !menuOpen && m.Y > bgTop - slot * A - 10)
-                hot = items.FirstOrDefault(i => !i.IsSep && i.P > 0.5 && Math.Abs(i.CX - mx) <= slot * i.S / 2);
+            if (hovering && drag == null && !menuOpen && m.Y > bgTop - slot * A - DockMotion.Lift(slot*A) - 10)
+                hot = items.FirstOrDefault(i => !i.IsSep && i.P > 0.5 && Math.Abs(i.CX - mx) <= slot * i.S * i.P / 2 + sp / 2);
             if (dropActive) hot = dropHot;
             lastHot = hot;
             busy |= UpdatePreview(hot, now, iconBase);
@@ -1347,17 +1521,22 @@ namespace OpenDock
             {
                 label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 double lw = label.DesiredSize.Width, lh = label.DesiredSize.Height;
-                var anchor = ToWindow(new Point(labelItem.CX, iconBase - slot * labelItem.S));
+                var anchor = ToWindow(new Point(labelItem.CX, iconBase - slot * labelItem.S - labelItem.Lift));
                 var at = DisplayLayout.Beside(anchor, new Size(lw, lh), position, new Rect(0, 0, Width, Height));
                 Canvas.SetLeft(label, at.X); Canvas.SetTop(label, at.Y);
             }
 
             bool wasBusy = prevBusy; prevBusy = busy;
-            if (!busy && !wasBusy && !hovering && drag == null && !dropActive && !menuOpen)
+            if (!busy && !wasBusy && drag == null && !dropActive && press == null)
             {
                 CompositionTarget.Rendering -= Frame;
                 looping = false;
-                Retint();
+                if (!menuOpen && (hovering || preview.MouseInside))
+                {
+                    restPoint=m;
+                    hoverWatch.Start();
+                }
+                else if (!menuOpen) Retint();
             }
         }
     }
@@ -1365,6 +1544,7 @@ namespace OpenDock
     // The icon that follows the cursor while dragging, plus the "poof" when it's dropped off the dock.
     class GhostWindow : Window
     {
+        readonly DispatcherTimer poofTimer = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(600) };
         readonly Image img = new Image();
         readonly Border tag = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(10, 3, 10, 4), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 24, 0, 0), Opacity = 0 };
         readonly Canvas puff = new Canvas();
@@ -1372,6 +1552,8 @@ namespace OpenDock
 
         public GhostWindow()
         {
+            poofTimer.Tick+=delegate {poofTimer.Stop(); Hide(); img.BeginAnimation(OpacityProperty,null); puff.Children.Clear();};
+            Closed+=delegate { poofTimer.Stop(); };
             WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent;
             ShowInTaskbar = false; Topmost = true; ShowActivated = false; Width = Height = Size; IsHitTestVisible = false;
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
@@ -1392,6 +1574,7 @@ namespace OpenDock
 
         public void Begin(ImageSource src, double size)
         {
+            poofTimer.Stop(); img.BeginAnimation(OpacityProperty,null);
             img.Source = src; img.Width = img.Height = size; img.Opacity = 1; tag.Opacity = 0;
             puff.Children.Clear();
             Show();
@@ -1431,9 +1614,7 @@ namespace OpenDock
                 ((TranslateTransform)tg.Children[1]).BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(Math.Sin(a) * d - 10, dur) { EasingFunction = ease });
                 e.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0, dur) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn } });
             }
-            var done = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
-            done.Tick += delegate { done.Stop(); Hide(); img.BeginAnimation(OpacityProperty, null); };
-            done.Start();
+            poofTimer.Start();
         }
     }
 
@@ -1443,6 +1624,52 @@ namespace OpenDock
         readonly Border panel; Border tintLayer;
         readonly ScaleTransform zoom = new ScaleTransform(0.86, 0.86);
         bool closing;
+        Point? press;
+
+        internal static bool DragStarted(Point start, Point current)
+        {
+            return Math.Abs(current.X-start.X)>=SystemParameters.MinimumHorizontalDragDistance ||
+                   Math.Abs(current.Y-start.Y)>=SystemParameters.MinimumVerticalDragDistance;
+        }
+
+        internal static DataObject FilePayload(string path)
+        {
+            return new DataObject(DataFormats.FileDrop, new[] { path });
+        }
+
+        void BindFile(StackPanel cell, string path)
+        {
+            cell.ToolTip = path;
+            cell.MouseLeftButtonDown += (s,e) => {
+                if(closing || !cell.CaptureMouse())return;
+                press=e.GetPosition(this);
+                e.Handled=true;
+            };
+            cell.LostMouseCapture += delegate { press=null; };
+            cell.MouseMove += (s,e) => {
+                if(closing || !cell.IsMouseCaptured || !press.HasValue ||
+                   e.LeftButton!=MouseButtonState.Pressed || !DragStarted(press.Value,e.GetPosition(this)))return;
+                e.Handled=true;
+                cell.ReleaseMouseCapture();
+                if(!File.Exists(path) && !Directory.Exists(path)){ Dismiss(); return; }
+                // Reveal the target underneath while keeping the drag source alive.
+                closing=true;
+                Hide();
+                try {
+                    FileDrag.Start(cell,path);
+                }
+                catch(System.Runtime.InteropServices.COMException ex){ App.Log(ex); }
+                finally { Close(); }
+            };
+            cell.MouseLeftButtonUp += (s,e) => {
+                if(!cell.IsMouseCaptured || !press.HasValue)return;
+                e.Handled=true;
+                bool open=!closing && new Rect(cell.RenderSize).Contains(e.GetPosition(cell)) &&
+                          !DragStarted(press.Value,e.GetPosition(this));
+                cell.ReleaseMouseCapture();
+                if(open){ Dismiss(); Launcher.Open(path); }
+            };
+        }
 
         public StackWindow(string folder, string title)
         {
@@ -1462,7 +1689,7 @@ namespace OpenDock
                 name.SetResourceReference(TextBlock.ForegroundProperty, "Fg");
                 var cell = new StackPanel { Width = 96, Margin = new Thickness(4, 6, 4, 6), Background = Brushes.Transparent, Cursor = Cursors.Hand };
                 cell.Children.Add(icon); cell.Children.Add(name);
-                cell.MouseLeftButtonUp += delegate { Launcher.Open(path); Dismiss(); };
+                BindFile(cell,path);
                 grid.Children.Add(cell);
             }
             var header = new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(6, 0, 0, 8) };
@@ -1483,7 +1710,7 @@ namespace OpenDock
                 CornerRadius = new CornerRadius(14), Margin = new Thickness(24, 16, 24, 30), Child = tint,
                 Effect = (Effect)Application.Current.Resources["MenuShadow"], RenderTransform = zoom, RenderTransformOrigin = new Point(0.5, 1), Opacity = 0
             };
-            Content = panel;
+            Content = panel; GlassRim.Panel(panel);
             Deactivated += delegate { Dismiss(); };
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Dismiss(); };
             SourceInitialized += delegate { Native.MakeToolWindow(new WindowInteropHelper(this).Handle, false); };

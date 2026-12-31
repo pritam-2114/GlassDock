@@ -21,7 +21,33 @@ namespace OpenDock
         [StructLayout(LayoutKind.Sequential)] struct MARGINS { public int l, r, t, b; }
         [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
 
-        public static bool Busy;
+        public static bool Busy { get; private set; }
+        static Action endFade;
+        // A dock click during a transfer reverses the same picture on its current
+        // path. No second capture, delayed ShowWindow or competing overlay.
+        internal sealed class Transfer
+        {
+            internal IntPtr Target;
+            internal bool Reversed;
+            internal Action Reverse, Finish;
+            internal Action Released;
+        }
+        static Transfer active;
+        internal static bool Reverse(IntPtr target)
+        {
+            if (active == null || active.Target != target) return false;
+            if (active.Reverse==null) { active.Finish(); return false; }
+            active.Reverse();
+            return true;
+        }
+
+        // A new action can finish a simple fade immediately. Never interrupt
+        // a Genie transfer that still owns the actual minimize/restore action.
+        internal static bool Prepare()
+        {
+            if (endFade != null) endFade();
+            return !Busy;
+        }
 
         static double Clamp(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
         static double Smooth(double t) { return t * t * (3 - 2 * t); }
@@ -59,12 +85,26 @@ namespace OpenDock
 
         // Minimizes (`restore` false) or restores a window picture between `win` and `icon` (screen DIPs).
         // `ready` runs once the picture is on screen (hide the real window then), `done` at the end.
-        public static void Minimize(BitmapSource shot, Rect win, Rect icon, bool restore, bool genie, Action ready, Action done, Func<bool> landed = null)
+        public static void Minimize(BitmapSource shot, Rect win, Rect icon, bool restore, bool genie, Action ready, Action done, Func<bool> landed = null, Transfer transfer = null)
         {
             // Genie needs the icon below the window (the usual bottom Dock); anywhere else it scales.
             if (genie && icon.Top < win.Top + win.Height * 0.5) genie = false;
             var area = Rect.Union(win, icon);
             area.Inflate(2, 2);
+            if (shot == null && transfer != null)
+            {
+                // A live DWM thumbnail can still animate a window for which
+                // PrintWindow was slow or the saved picture has been evicted.
+                var live = new PreviewWindow.LiveThumbnail(transfer.Target);
+                Play(area, 245, null, t =>
+                {
+                    double p = Smooth(restore ? 1-t : t);
+                    var r = new Rect(Lerp(win.X,icon.X,p)-area.Left,Lerp(win.Y,icon.Y,p)-area.Top,
+                        Lerp(win.Width,icon.Width,p),Lerp(win.Height,icon.Height,p));
+                    live.Draw(r,1-.8*p);
+                }, ready, done, null, landed, transfer:transfer, live:live);
+                return;
+            }
             if (!genie)
             {
                 Play(area, 260, (dc, t) =>
@@ -75,23 +115,23 @@ namespace OpenDock
                     dc.PushOpacity(1 - Clamp((p - 0.5) / 0.5) * 0.85);
                     Picture(dc, shot, r);
                     dc.Pop();
-                }, null, ready, done, null, landed);
+                }, null, ready, done, null, landed, transfer:transfer);
                 return;
             }
             var mesh = new Mesh(shot, area, Math.Max(24, Math.Min(64, (int)(win.Height / 12))), 8);
-            Play(area, 440, null, t =>
+            Play(area, 335, null, t =>
             {
                 double p = restore ? 1 - t : t;
                 mesh.Bend((double v, out double y, out double l, out double r) => GenieRow(win, icon, p, v, out y, out l, out r));
                 mesh.View.Opacity = 1 - Clamp((p - 0.86) / 0.14) * 0.9;
-            }, ready, done, mesh.View, landed);
+            }, ready, done, mesh.View, landed, transfer:transfer);
         }
 
         // Opening, the way macOS does it: the window springs up from 92% of its size and fades in, quick at first and
         // settling gently -- no bounce, all over in a fifth of a second.
         public static void Open(BitmapSource shot, Rect win, Action done)
         {
-            Play(win, 200, (dc, t) =>
+            Play(win, 165, (dc, t) =>
             {
                 double e = 1 - Math.Pow(1 - t, 4), k = 0.92 + 0.08 * e;
                 var r = new Rect(win.Width * (1 - k) / 2, win.Height * (1 - k) / 2, win.Width * k, win.Height * k);
@@ -99,7 +139,7 @@ namespace OpenDock
                 dc.PushOpacity(1 - (1 - fade) * (1 - fade));
                 Picture(dc, shot, r);
                 dc.Pop();
-            }, null, null, done);
+            }, null, null, done, fade: true);
         }
 
         // A window picture with the corners Windows 11 rounds on the real one.
@@ -114,14 +154,14 @@ namespace OpenDock
         // Closing: the window sinks back a little as it fades away, like macOS.
         public static void Close(BitmapSource shot, Rect win)
         {
-            Play(win, 200, (dc, t) =>
+            Play(win, 150, (dc, t) =>
             {
                 double e = t * t, s = 1 - 0.07 * e;
                 var r = new Rect(win.Width * (1 - s) / 2, win.Height * (1 - s) / 2, win.Width * s, win.Height * s);
                 dc.PushOpacity(1 - e);
                 Picture(dc, shot, r);
                 dc.Pop();
-            }, null, null, null);
+            }, null, null, null, fade: true);
         }
 
         // Maximize / un-maximize: the picture grows (or shrinks) to the new frame.
@@ -140,7 +180,7 @@ namespace OpenDock
         // An overlay over `area` that redraws every frame for `ms`. The clock starts with the first frame actually
         // on screen, so a slow first render can't eat the start of the effect.
         // `landed` (optional) keeps the last frame up until the real window is back on screen.
-        static void Play(Rect area, double ms, Action<DrawingContext, double> draw, Action<double> step, Action ready, Action done, UIElement content = null, Func<bool> landed = null)
+        static void Play(Rect area, double ms, Action<DrawingContext, double> draw, Action<double> step, Action ready, Action done, UIElement content = null, Func<bool> landed = null, bool fade = false, Transfer transfer = null, PreviewWindow.LiveThumbnail live = null)
         {
             Busy = true;
             // On whole screen pixels, so the last frame lines up with the window exactly (no soft, half-pixel copy).
@@ -181,46 +221,107 @@ namespace OpenDock
                 Native.SetWindowPos(h, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | 0x20 /* FRAMECHANGED */);
             };
             var clock = new System.Diagnostics.Stopwatch();
-            int warm = 0;
-            bool finished = false;
+            bool painted=false, finished=false, released=false;
+            double position=0, lastTime=0;
             EventHandler frame = null;
-            Action<double> show = t => { if (painter != null) { painter.T = t; painter.InvalidateVisual(); } if (step != null) step(t); };
-            frame = delegate
+            var close = new System.Windows.Threading.DispatcherTimer();
+            var watchdog = new System.Windows.Threading.DispatcherTimer { Interval=TimeSpan.FromMilliseconds(ms+800) };
+            Action complete = () =>
             {
-                if (!clock.IsRunning)
-                {
-                    show(0);
-                    if (++warm < 2) return;          // let the first frame reach the screen
-                    int uncloak = 0; Native.DwmSetWindowAttribute(h, 13, ref uncloak, 4);
-                    try { if (ready != null) ready(); } catch (Exception ex) { App.Log(ex); }
-                    clock.Start();
-                    return;
-                }
-                double t2 = Math.Min(1, clock.Elapsed.TotalMilliseconds / ms);
-                show(t2);
-                if (t2 < 1 || finished) return;
+                if (finished) return;
                 finished = true;
+                if(transfer!=null) transfer.Reverse=null;
                 CompositionTarget.Rendering -= frame;
                 try { if (done != null) done(); } catch (Exception ex) { App.Log(ex); }
-                // a frame for the real window to appear before the picture goes (longer for another app's window)
-                var close = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(landed != null ? 16 : 34) };
-                var waited = System.Diagnostics.Stopwatch.StartNew();
-                close.Tick += delegate
+            };
+            Action release = () =>
+            {
+                if (released) return;
+                released=true;
+                close.Stop(); watchdog.Stop();
+                if (fade) endFade=null;
+                complete();
+                int hide=1; Native.DwmSetWindowAttribute(h,13,ref hide,4);
+                if(live!=null)live.Dispose();
+                ghost.Content=null;
+                if (pool==null) pool=ghost; else ghost.Close();
+                Busy=false;
+                if(transfer!=null){
+                    active=null;
+                    if(transfer.Released!=null)transfer.Released();
+                }
+            };
+            Action<double> show = t => { if (painter != null) { painter.T = t; painter.InvalidateVisual(); } if (step != null) step(t); };
+            Action start = () =>
+            {
+                int uncloak=0; Native.DwmSetWindowAttribute(h,13,ref uncloak,4);
+                clock.Start();
+                try { if (ready != null) ready(); } catch (Exception ex) { App.Log(ex); }
+            };
+            frame = delegate
+            {
+                if (finished) return;
+                if (!clock.IsRunning)
                 {
-                    bool back = true;
-                    try { back = landed == null || landed(); } catch { }
-                    if (!back && waited.ElapsedMilliseconds < 600) { close.Interval = TimeSpan.FromMilliseconds(16); return; }
-                    if (landed != null && close.Interval.TotalMilliseconds < 30) { close.Interval = TimeSpan.FromMilliseconds(50); return; }   // and painted
-                    close.Stop(); Busy = false;
-                    // hidden again and kept for next time
-                    int hide = 1; Native.DwmSetWindowAttribute(h, 13, ref hide, 4);
-                    ghost.Content = null;
-                    if (pool == null) pool = ghost; else ghost.Close();
-                };
+                    if (!painted && !fade) { painted=true; return; }
+                    start();
+                    return;
+                }
+                bool backwards=transfer!=null && transfer.Reversed;
+                double now=clock.Elapsed.TotalMilliseconds;
+                position=Clamp(position+(backwards?-1:1)*(now-lastTime)/ms);
+                lastTime=now;
+                show(position);
+                if (backwards ? position>0 : position<1) return;
+                complete();
+                if (fade && done==null) { release(); return; }
+                if (transfer!=null && landed!=null && landed()) { release();return; }
+                close.Interval=TimeSpan.FromMilliseconds(landed!=null?16:22);
                 close.Start();
             };
-            if (!reused) ghost.Show();
-            CompositionTarget.Rendering += frame;
+            bool landing=false;
+            close.Tick += delegate
+            {
+                if (landed!=null && !landing && clock.ElapsedMilliseconds<lastTime+350)
+                {
+                    try { if (!landed()) return; } catch { }
+                    landing=true; close.Interval=TimeSpan.FromMilliseconds(34);return;
+                }
+                release();
+            };
+            // A suspended compositor must not strand a hidden window or a busy flag.
+            watchdog.Tick += delegate { if (!clock.IsRunning && ready!=null) start(); release(); };
+            if (fade) endFade=release;
+            if(transfer!=null)
+            {
+                active=transfer;
+                transfer.Finish=release;
+                transfer.Reverse=delegate {
+                    transfer.Reversed=!transfer.Reversed;
+                    watchdog.Stop();watchdog.Start();
+                };
+            }
+            try
+            {
+                if (!reused) ghost.Show();
+                if(live!=null)
+                {
+                    live.Attach(h);
+                    if(!live.Draw(new Rect(0,0,1,1),0))
+                    {
+                        // An app can opt out of DWM previews. Complete the requested
+                        // action right away rather than waiting on an empty overlay.
+                        if(ready!=null)ready();
+                        release();
+                        return;
+                    }
+                }
+                show(0);
+                if(transfer!=null && App.Dock!=null)App.Dock.BringToFront();
+                CompositionTarget.Rendering+=frame;
+                watchdog.Start();
+            }
+            catch (Exception ex) { App.Log(ex); if(!clock.IsRunning && ready!=null) start(); release(); }
         }
 
         static Window pool;
@@ -229,7 +330,7 @@ namespace OpenDock
         public static void Warm()
         {
             if (pool != null || Busy) return;
-            Play(new Rect(-20000, -20000, 2, 2), 1, (dc, t) => { }, null, null, null);
+            Play(new Rect(-20000, -20000, 2, 2), 1, (dc, t) => { }, null, null, null, fade:true);
         }
 
         class Painter : FrameworkElement

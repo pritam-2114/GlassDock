@@ -35,13 +35,18 @@ namespace OpenDock
 
         public static Profile Current() { int i = Settings.ColorProfile; return i == CustomIndex ? Custom() : Presets[i >= 0 && i < Presets.Length ? i : 0]; }
 
+        static readonly double[] lum = { 0.2126, 0.7152, 0.0722 };
+        static double[] Gains(Profile p)
+        {
+            double t = Math.Max(-1, Math.Min(1, p.Warmth));
+            // warm: less blue (and a little green); cool: less red
+            return t >= 0 ? new[] { 1.0, 1 - 0.06 * t, 1 - 0.22 * t } : new[] { 1 + 0.16 * t, 1 + 0.05 * t, 1.0 };
+        }
+
         // Row-vector convention (Windows' MAGCOLOREFFECT): out[col] = sum(in[row] * m[row, col]) + m[4, col].
         public static float[] Matrix(Profile p)
         {
-            double[] lum = { 0.2126, 0.7152, 0.0722 };
-            double t = Math.Max(-1, Math.Min(1, p.Warmth));
-            // warm: less blue (and a little green); cool: less red
-            double[] gain = t >= 0 ? new[] { 1.0, 1 - 0.06 * t, 1 - 0.22 * t } : new[] { 1 + 0.16 * t, 1 + 0.05 * t, 1.0 };
+            var gain = Gains(p);
             var m = new float[25];
             for (int col = 0; col < 3; col++)
             {
@@ -63,6 +68,29 @@ namespace OpenDock
         [DllImport("Magnification.dll")] static extern bool MagSetFullscreenColorEffect(ref MAGCOLOREFFECT e);
 
         static bool started;
+        static Profile applied;
+
+        // Screen captures already contain the display profile. Undo it on
+        // small title-bar samples so Windows applies it just once on redraw.
+        internal static void RestoreSample(byte[] pixels) { RestoreSample(pixels, applied); }
+        internal static void RestoreSample(byte[] pixels, Profile p)
+        {
+            if(p==null || p.Contrast<=0) return;
+            var gain=Gains(p);
+            double offset=255*(0.5*(1-p.Contrast)+p.Brightness);
+            double sat=p.Saturation>0 ? 1/p.Saturation : 0;
+            for(int i=0;i<pixels.Length;i+=4)
+            {
+                double r=(pixels[i+2]/gain[0]-offset)/p.Contrast;
+                double g=(pixels[i+1]/gain[1]-offset)/p.Contrast;
+                double b=(pixels[i]/gain[2]-offset)/p.Contrast;
+                double y=lum[0]*r+lum[1]*g+lum[2]*b;
+                pixels[i+2]=Channel(y+(r-y)*sat);
+                pixels[i+1]=Channel(y+(g-y)*sat);
+                pixels[i]=Channel(y+(b-y)*sat);
+            }
+        }
+        static byte Channel(double v) { return (byte)Math.Max(0,Math.Min(255,Math.Round(v))); }
 
         // Applies the chosen profile (Standard switches the effect off entirely, so it costs nothing).
         public static void Apply()
@@ -71,16 +99,18 @@ namespace OpenDock
             {
                 var p = Current();
                 bool plain = p.Saturation == 1 && p.Contrast == 1 && p.Brightness == 0 && p.Warmth == 0;
-                if (plain) { if (started) { var id = new MAGCOLOREFFECT { m = Matrix(p) }; MagSetFullscreenColorEffect(ref id); MagUninitialize(); started = false; } return; }
+                if (plain) { Stop(); return; }
                 if (!started) started = MagInitialize();
                 var e = new MAGCOLOREFFECT { m = Matrix(p) };
                 if (!MagSetFullscreenColorEffect(ref e)) App.Log("Colour profile: Windows refused the colour effect");
+                else applied=p;
             }
             catch (Exception ex) { App.Log(ex); }
         }
 
         public static void Stop()
         {
+            applied=null;
             if (!started) return;
             try { var id = new MAGCOLOREFFECT { m = Matrix(Presets[0]) }; MagSetFullscreenColorEffect(ref id); MagUninitialize(); } catch { }
             started = false;

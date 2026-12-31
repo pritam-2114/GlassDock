@@ -30,7 +30,25 @@ namespace OpenDock
         static GlobalSystemMediaTransportControlsSessionManager manager;
         static GlobalSystemMediaTransportControlsSession session;
         static Dispatcher ui;
-        static int generation;
+        // Track identity is independent of repeated Windows metadata notifications.
+        static int generation, request, retries;
+        static bool loading;
+        static string album;
+        static readonly DispatcherTimer retry = new DispatcherTimer(DispatcherPriority.Background);
+        static NowPlaying() { retry.Tick += delegate { retry.Stop(); ReadProps(); }; }
+        static void ResetArt()
+        {
+            generation++; loading=false; retries=0; retry.Stop();
+            Art=null; Accent=Colors.White;
+        }
+        static void RetryArt(int gen)
+        {
+            if(gen!=generation) return;
+            loading=false;
+            if(!Active || Art!=null || retry.IsEnabled || retries>=4) return;
+            retry.Interval=TimeSpan.FromMilliseconds(300 << retries++);
+            retry.Start();
+        }
         static readonly global::Windows.Foundation.TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> onProps = (s, e) => Post(ReadProps);
         static readonly global::Windows.Foundation.TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> onPlayback = (s, e) => Post(ReadPlayback);
 
@@ -69,69 +87,157 @@ namespace OpenDock
             if (s != session)
             {
                 if (session != null) try { session.MediaPropertiesChanged -= onProps; session.PlaybackInfoChanged -= onPlayback; } catch { }
+                ResetArt(); Title=Artist=album=null;
                 session = s;
                 if (s != null) { s.MediaPropertiesChanged += onProps; s.PlaybackInfoChanged += onPlayback; }
             }
-            ReadPlayback();
+            ReadPlayback(false);
             ReadProps();
         }
 
-        static void ReadPlayback()
+        static void ReadPlayback() { ReadPlayback(true); }
+        static void ReadPlayback(bool refresh)
         {
             bool playing = false;
             try { playing = session != null && session.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; } catch { }
             if (Playing && !playing) PausedAt = DateTime.UtcNow;
+            if (Playing == playing) return;
             Playing = playing;
+            if (refresh && playing && Art==null && !loading) { retries=0; ReadProps(); }
             Raise();
         }
 
         static void ReadProps()
         {
             var s = session;
-            int gen = ++generation;
-            if (s == null) { Title = Artist = null; Art = null; Raise(); return; }
+            int id = ++request;
+            if (s == null) { Raise(); return; }
             try
             {
-                Then(s.TryGetMediaPropertiesAsync(), p =>
+                WinRT.Then(s.TryGetMediaPropertiesAsync(), p =>
                 {
-                    if (gen != generation) return;
+                    if (id != request || s != session) return;
+                    if (p == null) { if (!loading) RetryArt(generation); return; }
                     string artist = string.IsNullOrEmpty(p.Artist) ? p.AlbumArtist : p.Artist;
-                    bool sameSong = p.Title == Title && artist == Artist;
-                    Title = p.Title; Artist = artist;
-                    if (!sameSong) { Art = null; Accent = Colors.White; LoadArt(p.Thumbnail, gen); }
-                    Raise();
-                });
+                    bool changed = p.Title != Title || artist != Artist || p.AlbumTitle != album;
+                    Title = p.Title; Artist = artist; album = p.AlbumTitle;
+                    if (changed) { ResetArt(); Raise(); }
+                    if (!Active || Art != null || loading) return;
+                    if (p.Thumbnail == null) RetryArt(generation);
+                    else LoadArt(p.Thumbnail, generation);
+                }, () => { if(id == request && !loading) RetryArt(generation); });
             }
             catch (Exception ex) { App.Log(ex); }
         }
 
         static void LoadArt(IRandomAccessStreamReference art, int gen)
         {
-            if (art == null) return;
-            Then(art.OpenReadAsync(), stream =>
+            loading = true;
+            retry.Stop();
+            Action failed = () => RetryArt(gen);
+            try
             {
-                var reader = new DataReader(stream);
-                Then(reader.LoadAsync((uint)Math.Min(stream.Size, 8u << 20)), n =>
+                WinRT.Then(art.OpenReadAsync(), stream =>
                 {
-                    var bytes = new byte[n];
-                    reader.ReadBytes(bytes);
-                    reader.Dispose(); stream.Dispose();
-                    if (gen != generation) return;
+                    if (stream == null) { failed(); return; }
+                    if (gen != generation) { stream.Dispose(); return; }
+                    DataReader reader = null;
+                    Action dispose = () => { if (reader != null) reader.Dispose(); stream.Dispose(); };
                     try
+                    {
+                        if (stream.Size == 0 || stream.Size > (8u << 20)) { dispose(); failed(); return; }
+                        reader = new DataReader(stream);
+                        WinRT.Then(reader.LoadAsync((uint)stream.Size), n =>
+                        {
+                            try
+                            {
+                                if (gen != generation) return;
+                                var bytes = new byte[n];
+                                reader.ReadBytes(bytes);
+                                DecodeArt(bytes, gen);
+                            }
+                            catch { failed(); }
+                            finally { dispose(); }
+                        }, () => { dispose(); failed(); });
+                    }
+                    catch { dispose(); failed(); }
+                }, failed);
+            }
+            catch { failed(); }
+        }
+
+        internal static bool Spotify
+        {
+            get { try { return session!=null && session.SourceAppUserModelId.IndexOf("spotify",StringComparison.OrdinalIgnoreCase)>=0; } catch { return false; } }
+        }
+
+        // Spotify for Windows sometimes pads a square cover with transparent
+        // gutters and a separate footer. Leave normal edge-to-edge art untouched.
+        internal static BitmapSource CoverImage(BitmapSource raw)
+        {
+            int n=raw.PixelWidth;
+            if(n!=raw.PixelHeight || n<64)return raw;
+            var source=new FormatConvertedBitmap(raw,PixelFormats.Bgra32,null,0);
+            var px=new byte[n*n*4];source.CopyPixels(px,n*4,0);
+            Func<int,int,byte> alpha=(x,y)=>px[4*(y*n+x)+3];
+            int x0=0;
+            while(x0<n/4 && alpha(x0,n/3)<96)x0++;
+            if(x0<n/12 || x0>n/7)return raw;
+            int edge=n-2*x0;
+            for(int i=0;i<edge;i+=4)
+                if(alpha(x0+i,2)<160 || alpha(x0+i,edge-2)<160 ||
+                   alpha(1,i)>40 || alpha(n-2,i)>40 || alpha(x0+i,edge+2)>40)return raw;
+            var square=new CroppedBitmap(raw,new Int32Rect(x0,0,edge,edge));
+            square.Freeze();return square;
+        }
+
+        internal static bool Timeline(out double position,out double duration,out bool seek)
+        {
+            position=duration=0;seek=false;
+            if(!Active)return false;
+            try
+            {
+                var timeline=session.GetTimelineProperties();
+                duration=timeline.EndTime.TotalSeconds;
+                if(duration<=0)return false;
+                double elapsed=Playing?Math.Max(0,(DateTimeOffset.UtcNow-timeline.LastUpdatedTime).TotalSeconds):0;
+                position=Math.Min(duration,Math.Max(0,timeline.Position.TotalSeconds+elapsed));
+                seek=session.GetPlaybackInfo().Controls.IsPlaybackPositionEnabled;
+                return true;
+            }
+            catch{return false;}
+        }
+
+        internal static void Seek(double seconds)
+        {
+            long ticks=TimeSpan.FromSeconds(Math.Max(0,seconds)).Ticks;
+            Send(s=>s.TryChangePlaybackPositionAsync(ticks));
+        }
+
+        static async void DecodeArt(byte[] bytes, int gen)
+        {
+            try
+            {
+                bool spotify=Spotify;
+                var image = await System.Threading.Tasks.Task.Run<BitmapSource>(() =>
+                {
+                    using (var input = new MemoryStream(bytes))
                     {
                         var bi = new BitmapImage();
                         bi.BeginInit();
                         bi.CacheOption = BitmapCacheOption.OnLoad;
-                        bi.StreamSource = new MemoryStream(bytes);
-                        bi.DecodePixelWidth = 120;
+                        bi.StreamSource = input;
+                        bi.DecodePixelWidth = 192;
                         bi.EndInit();
                         bi.Freeze();
-                        Art = bi; Accent = Vivid(bi);
-                        Raise();
+                        return spotify?CoverImage(bi):bi;
                     }
-                    catch { }
                 });
-            });
+                if (gen != generation) return;
+                Accent = Vivid(image); Art = image; loading=false;
+                Raise();
+            }
+            catch { RetryArt(gen); }
         }
 
         // The cover's average colour, brightened, for the waveform -- the way the iPhone tints it.
@@ -247,10 +353,13 @@ namespace OpenDock
             FontFamily = Theme.Font; Foreground = Brushes.White;
             pill.Children.Add(shape);
             pill.Children.Add(shade);
+            // Keep artwork and controls inside the same curve during the spring.
+            body.SizeChanged += (sender, e) =>
+                body.Clip = new RectangleGeometry(new Rect(e.NewSize), shape.RadiusX, shape.RadiusY);
             pill.Children.Add(body);
             pill.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 18, ShadowDepth = 3, Opacity = 0.35, Color = Colors.Black };
             zone.Child = pill;
-            Content = zone;
+            Content = zone; GlassRim.Panel(shape);
 
             // Touching it with the cursor opens it: a quick peek at the time when idle, the full view of an activity.
             zone.MouseEnter += delegate { hoverOut.Stop(); if (!expanded && CanExpand) { hoverIn.Interval = TimeSpan.FromMilliseconds(MediaShown || TimerShown ? 140 : 70); hoverIn.Start(); } };

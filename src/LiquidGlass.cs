@@ -897,11 +897,11 @@ namespace OpenDock
             foreach (var pair in new[] { Tuple.Create("Fg", fg), Tuple.Create("MenuFg", fg), Tuple.Create("FgDim", dim), Tuple.Create("MenuFgDim", dim) })
             {
                 var b = root.Resources[pair.Item1] as SolidColorBrush;
-                if (b == null || b.IsFrozen)
+                if (b == null || b.IsFrozen || b.IsSealed)
                 {
-                    var start = b != null ? b.Color : (Application.Current.TryFindResource(pair.Item1) as SolidColorBrush ?? new SolidColorBrush(pair.Item2)).Color;
-                    b = new SolidColorBrush(start);
-                    root.Resources[pair.Item1] = b;
+                    // Resource dictionaries can freeze a brush as soon as it is assigned.
+                    if (b == null || b.Color != pair.Item2) root.Resources[pair.Item1] = new SolidColorBrush(pair.Item2);
+                    continue;
                 }
                 if (b.Color != pair.Item2) b.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(pair.Item2, TimeSpan.FromMilliseconds(250)));
             }
@@ -952,7 +952,7 @@ namespace OpenDock
 
         public GlassTile(Rect at, double radius)
         {
-            At = at; Radius = radius; Width = at.Width; Height = at.Height;
+            At = at; Radius = radius; Width = at.Width; Height = at.Height; GlassRim.Tile(this);
             CornerRadius = new CornerRadius(radius);
             BorderThickness = new Thickness(1);
             SetResourceReference(BorderBrushProperty, "CcRim");
@@ -1109,25 +1109,29 @@ namespace OpenDock
         protected virtual void Prepare() { }
         // Shows live values (switches, levels); runs once the panel knows whether it's over something bright.
         protected abstract void Refresh();
+        // Once per opening, never from a layout or a completed data request.
+        protected virtual void OnPanelShown() { }
 
         // Opens under `from` (its menu bar item; null lines it up with the screen's right edge), or closes it.
         public void ToggleFrom(FrameworkElement from)
         {
             if (closing) return;                                                // this click is the one closing it
             if (IsVisible) { Dismiss(false); return; }
-            if ((DateTime.UtcNow - hiddenAt).TotalMilliseconds < 350) return;   // ...or the one that just closed it
+            if ((DateTime.UtcNow - hiddenAt).TotalMilliseconds < 90) return;    // ...or the one that just closed it
             if (current != null && current != this) current.Dismiss(true);
             current = this;
             anchor = from;
-            foreach (var t in tiles) t.Quiet = true;
             Prepare();
+            foreach (var t in tiles) t.Quiet = true;
             Place();
             Frost();
             Refresh();
+            AnimateIn();
             Show();
             Native.Activate(new WindowInteropHelper(this).Handle);
             Outside.Watch(this, () => Dismiss(false));
-            AnimateIn();
+            foreach (var t in tiles) t.Quiet = false;
+            OnPanelShown();
         }
 
         public void Dismiss(bool instant)
@@ -1216,7 +1220,7 @@ namespace OpenDock
             light = bright;
             string[] keys = { "CcFg", "CcDim", "CcInner", "CcTrack", "CcFill", "CcHover", "CcTint", "CcRow" };
             // the tint (index 6) is light: macOS 26's Control Center lets the backdrop through nearly untouched
-            string[] dark = { "#F2FFFFFF", "#E6FFFFFF", "#33FFFFFF", "#40FFFFFF", "#F2FFFFFF", "#14FFFFFF", "#38000000", "#1FFFFFFF" };
+            string[] dark = { "#F2FFFFFF", "#E6FFFFFF", "#33FFFFFF", "#40FFFFFF", "#F2FFFFFF", "#14FFFFFF", "#38242734", "#1FFFFFFF" };
             string[] pale = { "#E6000000", "#D9000000", "#17000000", "#21000000", "#80000000", "#0D000000", "#26000000", "#12000000" };   // light glass stays see-through
             for (int i = 0; i < keys.Length; i++) Resources[keys[i]] = Theme.B(bright ? pale[i] : dark[i]);
             Resources["CcTint"] = Theme.Tint(bright ? pale[6] : dark[6]);   // the Liquid Glass slider
@@ -1240,42 +1244,18 @@ namespace OpenDock
 
         // ---------- animation ----------
 
-        Point Origin { get { return new Point(Width - Pad, Pad); } }   // the corner nearest the menu bar item
-        static double Distance(GlassTile t, Point p) { return (new Point(t.At.X + t.At.Width / 2, t.At.Y + t.At.Height / 2) - p).Length; }
-
-        // The pieces spring out one after another, the nearest to the menu bar first.
+        // A single fade keeps controls at their final hit targets from the first frame.
         void AnimateIn()
         {
-            double last = 0;
-            foreach (var t in tiles)
-            {
-                double wait = Distance(t, Origin) * 0.3;
-                last = Math.Max(last, wait);
-                var delay = TimeSpan.FromMilliseconds(wait);
-                var ease = new BackEase { Amplitude = 0.4, EasingMode = EasingMode.EaseOut };
-                t.Opacity = 0; t.Zoom.ScaleX = t.Zoom.ScaleY = 0.6;
-                t.Zoom.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.6, 1, TimeSpan.FromMilliseconds(460)) { BeginTime = delay, EasingFunction = ease });
-                t.Zoom.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.6, 1, TimeSpan.FromMilliseconds(460)) { BeginTime = delay, EasingFunction = ease });
-                t.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(170)) { BeginTime = delay });
-            }
-            var opened = tiles.ToList();
-            Later(last + 480, () => { foreach (var t in opened) t.Quiet = false; });
+            canvas.BeginAnimation(OpacityProperty, new DoubleAnimation(.65, 1, TimeSpan.FromMilliseconds(95))
+                { FillBehavior = FillBehavior.Stop, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
-        // ...and shrink back toward it, the farthest first.
         void AnimateOut(Action done)
         {
-            double far = tiles.Count == 0 ? 0 : tiles.Max(t => Distance(t, Origin));
-            foreach (var t in tiles)
-            {
-                var delay = TimeSpan.FromMilliseconds((far - Distance(t, Origin)) * 0.12);
-                var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
-                var time = TimeSpan.FromMilliseconds(170);
-                t.Zoom.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.82, time) { BeginTime = delay, EasingFunction = ease });
-                t.Zoom.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.82, time) { BeginTime = delay, EasingFunction = ease });
-                t.BeginAnimation(OpacityProperty, new DoubleAnimation(0, time) { BeginTime = delay, EasingFunction = ease });
-            }
-            Later(far * 0.12 + 190, done);
+            var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(65));
+            fade.Completed += delegate { done(); };
+            canvas.BeginAnimation(OpacityProperty, fade);
         }
 
         // ---------- building blocks ----------

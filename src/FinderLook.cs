@@ -58,27 +58,39 @@ namespace OpenDock
             return list;
         }
 
+        // Resolve shortcut metadata on a dedicated shell thread, off the UI thread.
+        System.Threading.Tasks.Task<List<Entry>> recentLoad;
+        static System.Threading.Tasks.Task<List<Entry>> RecentFilesAsync()
+        {
+            var result=new System.Threading.Tasks.TaskCompletionSource<List<Entry>>();
+            var thread=new System.Threading.Thread(()=>{
+                try { result.SetResult(RecentEntries()); }
+                catch(Exception ex){ result.SetException(ex); }
+            }) { IsBackground=true,Name="Finder Recents" };
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.Start();
+            return result.Task;
+        }
+
         // The files you opened lately, newest first (Windows keeps a shortcut to each in your Recent folder).
         static List<Entry> RecentEntries()
         {
             var list = new List<Entry>();
-            try
+            string dir = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var lnk in new DirectoryInfo(dir).EnumerateFiles("*.lnk").OrderByDescending(f => f.LastWriteTime).Take(200))
             {
-                string dir = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
-                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var lnk in new DirectoryInfo(dir).EnumerateFiles("*.lnk").OrderByDescending(f => f.LastWriteTime).Take(200))
-                {
-                    string target = null;
-                    try { target = (string)shell.CreateShortcut(lnk.FullName).TargetPath; } catch { }
-                    if (string.IsNullOrEmpty(target) || !File.Exists(target) || !seen.Add(target)) continue;
+                string target = null;
+                try { target = (string)shell.CreateShortcut(lnk.FullName).TargetPath; } catch { }
+                if (string.IsNullOrEmpty(target) || !seen.Add(target) || !File.Exists(target)) continue;
+                try {
                     var fi = new FileInfo(target);
                     list.Add(new Entry { Name = fi.Name, Path = fi.FullName, Kind = fi.Extension.TrimStart('.').ToUpperInvariant() + " file",
                         Modified = lnk.LastWriteTime.ToString("g"), SizeText = Size(fi.Length), When = lnk.LastWriteTime, Bytes = fi.Length });
                     if (list.Count >= 60) break;
-                }
+                } catch(IOException){} catch(UnauthorizedAccessException){}
             }
-            catch (Exception ex) { App.Log(ex); }
             return list;
         }
 
@@ -118,25 +130,37 @@ namespace OpenDock
             return list;
         }
 
-        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int SHEmptyRecycleBin(IntPtr h, string root, uint flags);
-
-        // Put Back / Delete Immediately on the selected items: Windows' own verbs, which ask before deleting for good.
         void TrashAct(string verb)
         {
-            var chosen = new HashSet<string>(Selected(), StringComparer.OrdinalIgnoreCase);
-            if (chosen.Count == 0) return;
-            System.Threading.Tasks.Task.Run(() => OnSta(() =>
-            {
-                dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-                foreach (dynamic it in sh.NameSpace(10).Items()) if (chosen.Contains((string)it.Path)) it.InvokeVerb(verb);
-            })).ContinueWith(t => { if (!paneClosed && path == TrashLocation) Load(); }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
+            if(path!=TrashLocation)return;
+            var selected=files.SelectedItems.Cast<Entry>().ToArray();
+            var chosen=new HashSet<string>(selected.Select(x=>x.Path),StringComparer.OrdinalIgnoreCase);
+            if(chosen.Count==0 || chosen.Contains(null))return;
+            if(verb=="delete"){
+                string subject=selected.Length==1?"“"+selected[0].Name+"”":selected.Length+" selected items";
+                if(!Sheet.ConfirmDeletion(host??this,subject))return;
+            }else if(verb!="undelete")return;
+            var owner=host??this;
+            string error=null;
+            System.Threading.Tasks.Task.Run(()=>OnSta(()=>{
+                try{
+                    if(verb=="delete") TrashSelection.Delete(chosen);
+                    else{
+                        dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                        foreach(dynamic it in sh.NameSpace(10).Items())
+                            if(chosen.Contains((string)it.Path)) it.InvokeVerb("undelete");
+                    }
+                }catch(Exception ex){App.Log(ex);error="Windows couldn’t finish the operation. Check the remaining items in Trash.";}
+            })).ContinueWith(t=>{
+                Launcher.RefreshTrash();
+                if(!paneClosed && path==TrashLocation)Load();
+                if(error!=null)Sheet.Tell(owner.IsVisible?owner:null,"Trash",error);
+            },System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         void EmptyTrash()
         {
-            var owner = new System.Windows.Interop.WindowInteropHelper(host ?? this).Handle;
-            System.Threading.Tasks.Task.Run(() => SHEmptyRecycleBin(owner, null, 0))
-                .ContinueWith(t => { if (!paneClosed && path == TrashLocation) Load(); }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
+            Launcher.EmptyBin(host??this,()=>{ if(!paneClosed && path==TrashLocation) Load(); });
         }
 
         // Where a folder is, for the title ("Documents — Local"): this PC, OneDrive, a removable drive, the network.
@@ -188,7 +212,14 @@ namespace OpenDock
             var shadow = new Border { Height = 36, CornerRadius = new CornerRadius(18), Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 1.5, Direction = 270, Opacity = 0.10 } };
             shadow.SetResourceReference(Border.BackgroundProperty, "Capsule");
             var holder = new Grid { VerticalAlignment = VerticalAlignment.Center };
-            holder.Children.Add(shadow); holder.Children.Add(pill);
+            holder.Children.Add(shadow);
+            holder.Children.Add(new Border{Height=36,CornerRadius=new CornerRadius(18),IsHitTestVisible=false,
+                Background=new LinearGradientBrush(new GradientStopCollection{
+                    new GradientStop(Color.FromArgb(68,255,255,255),0),
+                    new GradientStop(Color.FromArgb(16,242,248,255),.33),
+                    new GradientStop(Color.FromArgb(4,255,255,255),.68),
+                    new GradientStop(Color.FromArgb(34,201,225,255),1)},new Point(0,0),new Point(0,1))});
+            holder.Children.Add(pill);
             WindowChrome.SetIsHitTestVisibleInChrome(holder, true);
             return holder;
         }

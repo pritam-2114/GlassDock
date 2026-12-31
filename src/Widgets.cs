@@ -181,7 +181,7 @@ namespace OpenDock
             var layers = new Grid();
             layers.Children.Add(sheen); layers.Children.Add(body);
             card.Child = layers;
-            Content = card;
+            Content = card; GlassRim.Panel(card);
             Build();
             SourceInitialized += delegate
             {
@@ -257,6 +257,10 @@ namespace OpenDock
             {
                 case "clock": Launcher.Shell("ms-clock:"); break;
                 case "calendar": ClockPanel.Toggle(null); break;
+                case "music":
+                    if(NowPlaying.Spotify)Launcher.Shell("spotify:");
+                    else ControlCenterWindow.Toggle();
+                    break;
                 case "weather": if (Weather.Place == null) App.OpenSettings("Desktop & Dock"); else Launcher.Shell("msnweather://forecast"); break;
                 case "battery": App.OpenSettings("Battery"); break;
             }
@@ -320,11 +324,11 @@ namespace OpenDock
             var a = IconLook.Accent;
             var tint = IconLook.OneColor
                 ? Theme.Tint(string.Format("#{0:X2}{1:X2}{2:X2}{3:X2}", dark ? 0xA6 : 0x99, (int)(a.R * (dark ? 0.55 : 0.92)), (int)(a.G * (dark ? 0.55 : 0.92)), (int)(a.B * (dark ? 0.55 : 0.92))))
-                : Theme.Tint(dark ? "#801C1C1E" : "#73F5F5F7");
+                : Theme.Tint(dark ? "#80242734" : "#73F5F5F7");
             // a bright patch of wallpaper behind a light-text widget: its text turns dark (and back), so it reads
-            bool bright = WallpaperBrightness(at) > (brightBehind ? 0.58 : 0.68);
+            bool bright = Settings.LiveGlass ? !dark : WallpaperBrightness(at) > (brightBehind ? 0.58 : 0.68);
             if (bright != brightBehind) { brightBehind = bright; Build(); }
-            var glass = WallpaperGlass(at, tint, fg != Brushes.White);
+            var glass = Settings.LiveGlass ? null : WallpaperGlass(at, tint, fg != Brushes.White);
             if (glass != null) Liquid.Bare(card);
             card.Background = glass ?? Glass.WallpaperPane(tint, at);
             sheen.Background = new LinearGradientBrush(new GradientStopCollection { new GradientStop(Color.FromArgb(dark ? (byte)0x26 : (byte)0x66, 255, 255, 255), 0),
@@ -360,6 +364,7 @@ namespace OpenDock
         public void Tick()
         {
             var now = DateTime.Now;
+            if (Kind == "music" && progress!=null)UpdateMusicTime();
             if (Kind == "clock" && hourHand != null)
             {
                 double s = now.Second, m = now.Minute + s / 60, h = now.Hour % 12 + m / 60;
@@ -499,41 +504,121 @@ namespace OpenDock
             return root;
         }
 
-        FrameworkElement Music()
+        Border progress, scrub;
+        TextBlock elapsed, remaining;
+        double duration;
+        bool seekable;
+
+        static string MusicTime(double seconds)
         {
-            var row = new DockPanel { Margin = new Thickness(14) };
-            var art = new Border { Width = Widgets.S - 28, Height = Widgets.S - 28, CornerRadius = new CornerRadius(12), Background = Theme.Dark ? Theme.B("#33FFFFFF") : Theme.B("#1A000000") };
-            if (NowPlaying.Active && NowPlaying.Art != null) art.Background = new ImageBrush(NowPlaying.Art) { Stretch = Stretch.UniformToFill };
-            else art.Child = new TextBlock { Text = "", FontFamily = Theme.Glyphs, FontSize = 40, Foreground = dim, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(art, Dock.Left);
-            row.Children.Add(art);
-            var words = new Grid { Margin = new Thickness(14, 2, 0, 0) };
-            words.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            words.RowDefinitions.Add(new RowDefinition());
-            var info = new StackPanel();
-            info.Children.Add(T(NowPlaying.Active ? NowPlaying.Title : "Not Playing", 14, FontWeights.SemiBold, fg));
-            if (NowPlaying.Active) info.Children.Add(T(NowPlaying.Artist ?? "", 12.5, FontWeights.Normal, dim));
-            words.Children.Add(info);
-            if (NowPlaying.Active)
-            {
-                var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(-6, 0, 0, 2) };
-                controls.Children.Add(Control("M11,0 L5,6 L11,12 Z M6,0 L0,6 L6,12 Z", 13, NowPlaying.Previous));
-                controls.Children.Add(Control(NowPlaying.Playing ? "M0,0 H3.6 V12 H0 Z M6.4,0 H10 V12 H6.4 Z" : "M0,0 L10,6 L0,12 Z", 18, NowPlaying.Toggle));
-                controls.Children.Add(Control("M0,0 L6,6 L0,12 Z M5,0 L11,6 L5,12 Z", 13, NowPlaying.Next));
-                Grid.SetRow(controls, 1);
-                words.Children.Add(controls);
-            }
-            row.Children.Add(words);
-            return row;
+            int t=(int)Math.Max(0,seconds);
+            return (t/60)+":"+(t%60).ToString("00");
         }
 
-        Border Control(string shape, double height, Action click)
+        void UpdateMusicTime()
         {
-            var data = Geometry.Parse(shape);
-            var path = new System.Windows.Shapes.Path { Data = data, Fill = fg, Stretch = Stretch.Fill, Height = height, Width = height * data.Bounds.Width / data.Bounds.Height, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var b = new Border { Width = 40, Height = 36, Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = path };
-            b.MouseLeftButtonDown += (s, e) => e.Handled = true;   // not a drag
-            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); };
+            double position;
+            if(!NowPlaying.Timeline(out position,out duration,out seekable))
+            {
+                progress.Width=0;
+                scrub.Visibility=Visibility.Hidden;
+                elapsed.Text=remaining.Text="";
+                return;
+            }
+            scrub.Visibility=Visibility.Visible;
+            scrub.Cursor=seekable?Cursors.Hand:Cursors.Arrow;
+            progress.Width=scrub.Width*position/duration;
+            elapsed.Text=MusicTime(position);
+            remaining.Text="−"+MusicTime(Math.Ceiling(duration-position));
+        }
+
+        FrameworkElement Music()
+        {
+            var root=new Grid();
+            bool active=NowPlaying.Active;
+            var cover=active?NowPlaying.Art as System.Windows.Media.Imaging.BitmapSource:null;
+            fg=Brushes.White;dim=Theme.B("#D9FFFFFF");
+            if(cover!=null)
+            {
+                // Four samples across the album blend into the glass without
+                // running a full-card blur on every progress update.
+                var wash=new System.Windows.Media.Imaging.TransformedBitmap(cover,
+                    new ScaleTransform(4.0/cover.PixelWidth,4.0/cover.PixelHeight));
+                wash.Freeze();
+                root.Children.Add(new Border {Background=new ImageBrush(wash){Stretch=Stretch.Fill},Opacity=.83});
+            }
+            root.Children.Add(new Border{Background=new LinearGradientBrush(
+                Color.FromArgb(70,12,12,18),Color.FromArgb(148,12,12,18),74)});
+            var content=new Grid{Margin=new Thickness(16,14,16,8)};
+            root.Children.Add(content);
+            var top=new DockPanel{Height=58,VerticalAlignment=VerticalAlignment.Top};
+            var art=new Border{Height=58,Width=58,CornerRadius=new CornerRadius(10),ClipToBounds=true,
+                Background=Theme.B("#20FFFFFF"),BorderBrush=Theme.B("#25FFFFFF"),BorderThickness=new Thickness(.75),
+                Effect=new DropShadowEffect{BlurRadius=7,ShadowDepth=2,Opacity=.22}};
+            if(cover!=null)art.Background=new ImageBrush(cover){Stretch=Stretch.UniformToFill};
+            else art.Child=new TextBlock{Text="♫",FontSize=28,Foreground=dim,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
+            DockPanel.SetDock(art,Dock.Left);top.Children.Add(art);
+            var info=new StackPanel {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(12,0,0,0)};
+            var title=T(active?NowPlaying.Title:"Not Playing",15,FontWeights.SemiBold,fg);
+            title.ToolTip=active?NowPlaying.Title:null;
+            info.Children.Add(title);
+            if(active && !string.IsNullOrWhiteSpace(NowPlaying.Artist))
+            {
+                var artist=T(NowPlaying.Artist,13,FontWeights.Normal,dim);
+                artist.Margin=new Thickness(0,1,0,0);info.Children.Add(artist);
+            }
+            top.Children.Add(info);content.Children.Add(top);
+            progress=null;
+            if(!active) return root;
+            var time=new DockPanel{Height=22,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,65,0,0)};
+            elapsed=T("",11.5,FontWeights.Medium,dim);remaining=T("",11.5,FontWeights.Medium,dim);
+            foreach(var label in new[]{elapsed,remaining})
+            {
+                label.Width=42;label.VerticalAlignment=VerticalAlignment.Center;
+                label.Typography.NumeralAlignment=FontNumeralAlignment.Tabular;
+            }
+            remaining.TextAlignment=TextAlignment.Right;
+            DockPanel.SetDock(elapsed,Dock.Left);DockPanel.SetDock(remaining,Dock.Right);
+            time.Children.Add(elapsed);time.Children.Add(remaining);
+            progress=new Border{Background=Theme.B("#EBFFFFFF"),Height=5,HorizontalAlignment=HorizontalAlignment.Left,CornerRadius=new CornerRadius(3)};
+            scrub=new Border{Background=Brushes.Transparent,Width=Widgets.M-2-32-84,Height=22,
+                Child=new Border{Background=Theme.B("#45FFFFFF"),Height=5,CornerRadius=new CornerRadius(3),Child=progress}};
+            scrub.MouseLeftButtonDown+=(s,e)=>{
+                e.Handled=true;
+                if(!seekable)return;
+                double x=Math.Max(0,Math.Min(scrub.Width,e.GetPosition(scrub).X));
+                NowPlaying.Seek(duration*x/scrub.Width);progress.Width=x;
+            };
+            time.Children.Add(scrub);content.Children.Add(time);
+            var controls=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,
+                VerticalAlignment=VerticalAlignment.Bottom};
+            const string pair="M1,1 Q1,-.5 2.4,.4 L12,6.6 V1 Q12,-.5 13.4,.4 L24,7 Q25.5,8 24,9 L13.4,15.6 Q12,16.5 12,15 V9.4 L2.4,15.6 Q1,16.5 1,15 Z";
+            var prev=Control(pair,15,"Previous",NowPlaying.Previous);
+            prev.Child.RenderTransformOrigin=new Point(.5,.5);prev.Child.RenderTransform=new ScaleTransform(-1,1);
+            controls.Children.Add(prev);
+            controls.Children.Add(Control(NowPlaying.Playing?
+                "M1,0 H5 Q6,0 6,1 V19 Q6,20 5,20 H1 Q0,20 0,19 V1 Q0,0 1,0 Z M11,0 H15 Q16,0 16,1 V19 Q16,20 15,20 H11 Q10,20 10,19 V1 Q10,0 11,0 Z":
+                "M0,2 Q0,-.6 2.5,.7 L17,9 Q19,10 17,11 L2.5,19.3 Q0,20.6 0,18 Z",
+                22,NowPlaying.Playing?"Pause":"Play",NowPlaying.Toggle));
+            controls.Children.Add(Control(pair,15,"Next",NowPlaying.Next));
+            content.Children.Add(controls);
+            return root;
+        }
+
+        Border Control(string shape,double height,string label,Action click)
+        {
+            var data=Geometry.Parse(shape);
+            var path=new System.Windows.Shapes.Path{Data=data,Fill=fg,Stretch=Stretch.Fill,Height=height,
+                Width=height*data.Bounds.Width/data.Bounds.Height,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+            var b=new Border{Width=70,Height=44,Background=Brushes.Transparent,Cursor=Cursors.Hand,Child=path,ToolTip=label};
+            System.Windows.Automation.AutomationProperties.SetName(b,label);
+            b.MouseLeftButtonDown+=(s,e)=>{e.Handled=true;if(b.CaptureMouse())path.Opacity=.55;};
+            b.LostMouseCapture+=delegate{path.Opacity=1;};
+            b.MouseLeftButtonUp+=(s,e)=>{
+                e.Handled=true;if(!b.IsMouseCaptured)return;
+                b.ReleaseMouseCapture();
+                if(new Rect(b.RenderSize).Contains(e.GetPosition(b)))click();
+            };
             return b;
         }
 

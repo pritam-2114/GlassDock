@@ -71,8 +71,9 @@ namespace OpenDock
         ShelfWindow()
         {
             Title="Shelf"; Icon=Art.Shelf; Width=560; Height=460; MinWidth=420; MinHeight=300;
-            var root=new DockPanel(); var head=new DockPanel { Height=52 }; head.Children.Add(TrafficLights());
-            var title=new TextBlock { Text="Shelf",Margin=new Thickness(110,0,0,0),VerticalAlignment=VerticalAlignment.Center,FontSize=16 }; title.SetResourceReference(ForegroundProperty,"Fg"); head.Children.Add(title);
+            var root=new DockPanel(); var head=new DockPanel { Height=52 };
+            var lights=TrafficLights(); DockPanel.SetDock(lights,Settings.MacTop ? Dock.Left : Dock.Right); head.Children.Add(lights);
+            var title=new TextBlock { Text="Shelf",Margin=new Thickness(16,0,0,0),VerticalAlignment=VerticalAlignment.Center,FontSize=16 }; title.SetResourceReference(ForegroundProperty,"Fg"); head.Children.Add(title);
             DockPanel.SetDock(head,Dock.Top); root.Children.Add(head);
             var buttons=new WrapPanel { Margin=new Thickness(12,4,12,4) };
             Func<string,Action,Button> add=(name,action)=> { var b=new Button { Content=name,Margin=new Thickness(3),Padding=new Thickness(10,5,10,5) }; b.SetResourceReference(FrameworkElement.StyleProperty,"Flat"); b.SetResourceReference(Control.ForegroundProperty,"Fg"); b.Click+=delegate { try { action(); } catch(Exception ex) { Sheet.Tell(null,"Shelf",ex.Message); } }; buttons.Children.Add(b); return b; };

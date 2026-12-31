@@ -13,23 +13,26 @@ using System.Windows.Threading;
 
 namespace OpenDock
 {
-    class MenuBarWindow : Window
+    partial class MenuBarWindow : Window
     {
         public AppBar Bar;
-        public static double H { get { return Math.Max(24,Math.Min(48,Settings.MenuBarHeight)); } }
+        public const int MinHeightDip = 20;
+        public static double H { get { return Math.Max(MinHeightDip,Math.Min(48,Settings.MenuBarHeight)); } }
         static IntPtr commandTarget;
         readonly Menu menu = new Menu { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Stretch };
         readonly MenuItem appMenu = new MenuItem();
         readonly TextBlock appName = new TextBlock { FontWeight = FontWeights.Bold };
         readonly TextBlock clock = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
         readonly StackPanel right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 10, 0) };
-        readonly DropShadowEffect glow = new DropShadowEffect { BlurRadius = 6, ShadowDepth = 0, Opacity = 0.35 };
+        readonly DropShadowEffect glow = new DropShadowEffect { BlurRadius = 3, ShadowDepth = 0.6, Direction = 270, Opacity = 0.34 };
         readonly Grid battery = new Grid { Width = 27, Height = 13, VerticalAlignment = VerticalAlignment.Center };
         // macOS 27: the charge, as a number inside the battery
         readonly TextBlock batteryText = new TextBlock { FontSize = 8.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Width = 24, TextAlignment = TextAlignment.Center, Margin = new Thickness(0, -0.5, 0, 0) };
         readonly Rectangle batteryFill = new Rectangle { RadiusX = 1.5, RadiusY = 1.5, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(2.2, 2.2, 0, 2.2) };
         readonly Path bolt = new Path { Data = Geometry.Parse("M7,0 L2,7 L5.5,7 L4,13 L10,5 L6.5,5 Z"), Width = 8, Height = 10, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 3, 0) };
-        readonly TextBlock net = new TextBlock { FontFamily = Theme.Glyphs, FontSize = 15, VerticalAlignment = VerticalAlignment.Center };
+        readonly Grid net = new Grid { Width = 17, Height = 15, VerticalAlignment = VerticalAlignment.Center };
+        int networkKind = -1;
+        Border network;
         Border batteryButton, bgApps, spotlightItem, focusItem;
         readonly TextBlock focusGlyph = new TextBlock { FontFamily = Theme.Glyphs, FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
 
@@ -52,14 +55,17 @@ namespace OpenDock
             Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); // invisible but clickable
             FontFamily = Theme.Font; FontSize = 13.5;
 
-            // Windows 11's flat four-square mark, kept vector-sharp at any display scale.
-            var logo = new Path
-            {
-                Width = 15, Height = 15, Margin = new Thickness(4, 0, 4, 0), Stretch = Stretch.Uniform,
-                Fill = new SolidColorBrush(Color.FromRgb(0x00, 0x78, 0xD4)), SnapsToDevicePixels = true,
-                Data = Geometry.Parse("M0,0H7V7H0Z M8,0H15V7H8Z M0,8H7V15H0Z M8,8H15V15H8Z")
-            };
+            // Vector mark follows the bar's foreground, independent of installed fonts.
+            var logo = Symbol(13.5, 16,
+                "M10.3,5.42 C10.06,2.84 12.59,0.24 15.22,0.05 C15.39,2.73 12.91,5.55 10.3,5.42 Z " +
+                "M10.12,6.75 C8.94,6.75 7.49,5.62 5.84,5.67 C2.52,5.73 0,8.66 0,12.73 " +
+                "C0,16.68 2.21,21.23 4.56,23.25 C6.51,24.92 8.02,23.01 10.21,23.01 " +
+                "C12.48,23.01 13.78,24.84 15.89,23.09 C17.6,21.66 19,19.11 19.58,17.48 " +
+                "C15.18,15.76 14.8,10.15 18.73,7.94 C17.63,6.41 15.93,5.57 14.11,5.53 " +
+                "C12.48,5.49 10.97,6.75 10.12,6.75 Z");
+            logo.Margin = new Thickness(5, 0, 2, 0);
             var logoMenu = Bar0(logo);
+            System.Windows.Automation.AutomationProperties.SetName(logoMenu, "Apple menu");
             logoMenu.Items.Add(Cmd("About This PC", null, AboutWindow.ShowIt));
             logoMenu.Items.Add(new Separator());
             logoMenu.Items.Add(Cmd("System Settings…", null, () => App.OpenSettings("General")));
@@ -67,7 +73,7 @@ namespace OpenDock
             logoMenu.Items.Add(Cmd("Desktop Scenes & Dock Studio…", null, ()=>App.OpenSettings("Workspace")));
             logoMenu.Items.Add(Cmd("App Store…", null, () => Launcher.Shell("ms-windows-store:")));
             logoMenu.Items.Add(new Separator());
-            logoMenu.Items.Add(Cmd("Force Quit…", "Ctrl+Shift+Esc", () => Launcher.Shell("taskmgr.exe")));
+            logoMenu.Items.Add(Cmd("Task Manager", "Ctrl+Shift+Esc", Launcher.TaskManager));
             logoMenu.Items.Add(new Separator());
             logoMenu.Items.Add(Cmd("Sleep", null, () => Native.SetSuspendState(false, false, false)));
             logoMenu.Items.Add(Cmd("Restart…", null, () => { if (Confirm("restart")) Process.Start("shutdown", "/r /t 0"); }));
@@ -84,81 +90,28 @@ namespace OpenDock
             appMenu.Items.Add(new MenuItem()); // placeholder so the submenu can open
             menu.Items.Add(appMenu);
 
-            var file = Bar0("File");
-            file.Items.Add(Keys("New Window", "Ctrl+N", 0x11, 0x4E));
-            file.Items.Add(Keys("New Tab", "Ctrl+T", 0x11, 0x54));
-            file.Items.Add(Keys("Open…", "Ctrl+O", 0x11, 0x4F));
-            file.Items.Add(new Separator());
-            file.Items.Add(Keys("Save", "Ctrl+S", 0x11, 0x53));
-            file.Items.Add(Keys("Save As…", "Ctrl+Shift+S", 0x11, 0x10, 0x53));
-            file.Items.Add(new Separator());
-            file.Items.Add(Keys("Print…", "Ctrl+P", 0x11, 0x50));
-            file.Items.Add(Keys("Close", "Ctrl+W", 0x11, 0x57));
-
-            var edit = Bar0("Edit");
-            edit.Items.Add(Keys("Undo", "Ctrl+Z", 0x11, 0x5A));
-            edit.Items.Add(Keys("Redo", "Ctrl+Y", 0x11, 0x59));
-            edit.Items.Add(new Separator());
-            edit.Items.Add(Keys("Cut", "Ctrl+X", 0x11, 0x58));
-            edit.Items.Add(Keys("Copy", "Ctrl+C", 0x11, 0x43));
-            edit.Items.Add(Keys("Paste", "Ctrl+V", 0x11, 0x56));
-            edit.Items.Add(Keys("Select All", "Ctrl+A", 0x11, 0x41));
-            edit.Items.Add(new Separator());
-            edit.Items.Add(Keys("Find…", "Ctrl+F", 0x11, 0x46));
-            edit.Items.Add(new Separator());
-            edit.Items.Add(Keys("Emoji & Symbols", "Win+.", 0x5B, 0xBE));
-
-            var view = Bar0("View");
-            view.Items.Add(Keys("Zoom In", "Ctrl++", 0x11, 0xBB));
-            view.Items.Add(Keys("Zoom Out", "Ctrl+−", 0x11, 0xBD));
-            view.Items.Add(Keys("Actual Size", "Ctrl+0", 0x11, 0x30));
-            view.Items.Add(new Separator());
-            view.Items.Add(Keys("Enter Full Screen", "F11", 0x7A));
-
-            var window = Bar0("Window");
-            window.Items.Add(Cmd("Minimize", null, () => Target(h => Native.ShowWindow(h, Native.SW_MINIMIZE))));
-            window.Items.Add(Cmd("Zoom", null, () => Target(h => Native.ShowWindow(h, Native.IsZoomed(h) ? Native.SW_RESTORE : Native.SW_MAXIMIZE))));
-            window.Items.Add(Cmd("Fill", "Ctrl+Alt+Enter", () => Tiling.Move(TargetHandle(), Tiling.Spot.Fill)));
-            window.Items.Add(Cmd("Center", null, () => Tiling.Move(TargetHandle(), Tiling.Spot.Center)));
-            // macOS 15's Move & Resize: halves, quarters, and arranging the two front windows together.
-            var tile = new MenuItem { Header = "Move & Resize" };
-            foreach (var spot in Tiling.MoveSpots)
-            {
-                var s = spot;
-                if (s == Tiling.Spot.TopLeft) tile.Items.Add(new Separator());
-                tile.Items.Add(Cmd(Tiling.Name(s), s == Tiling.Spot.Left ? "Ctrl+Alt+←" : s == Tiling.Spot.Right ? "Ctrl+Alt+→" : null, () => Tiling.Move(TargetHandle(), s)));
-            }
-            tile.Items.Add(new Separator());
-            tile.Items.Add(Cmd("Left & Right", null, () => Tiling.Arrange(Tiling.Spot.Left, Tiling.Spot.Right)));
-            tile.Items.Add(Cmd("Right & Left", null, () => Tiling.Arrange(Tiling.Spot.Right, Tiling.Spot.Left)));
-            tile.Items.Add(Cmd("Top & Bottom", null, () => Tiling.Arrange(Tiling.Spot.Top, Tiling.Spot.Bottom)));
-            tile.Items.Add(Cmd("Quarters", null, Tiling.Quarters));
-            tile.Items.Add(Cmd("Recent Windows", "Ctrl+Alt+R", RecentArrange.Arrange));
-            tile.Items.Add(new Separator());
-            tile.Items.Add(Cmd("Return to Previous Size", "Ctrl+Alt+Backspace", () => Tiling.Move(TargetHandle(), Tiling.Spot.Restore)));
-            window.Items.Add(tile);
-            window.Items.Add(new Separator());
-            window.Items.Add(Cmd("Mission Control", "Ctrl+Alt+↑", () => MissionControl.Toggle(IntPtr.Zero)));
-            window.Items.Add(Cmd("Show All Windows", "Ctrl+Alt+↓", () => MissionControl.Toggle(TargetHandle())));
-            window.Items.Add(Cmd("Close Window", "Alt+F4", () => Target(h => Native.PostMessage(h, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))));
-
-            var help = Bar0("Help");
-            searchItem = Cmd("Search", "Alt+Space", App.ToggleSpotlight);
-            help.Items.Add(searchItem);
-            help.Items.Add(Keys("App Help", "F1", 0x70));
+            foreach(string heading in new[]{"File","Edit","View"}) BindCommands(Bar0(heading),heading);
+            var window=Bar0("Window");
+            window.Items.Add(new MenuItem());
+            window.SubmenuOpened+=(sender,e)=>{
+                if(e.OriginalSource!=window)return;
+                window.Items.Clear();
+                BuildWindowCommands(window,TargetHandle());
+            };
+            searchItem=Cmd("Search","Alt+Space",App.ToggleSpotlight);
+            BindCommands(Bar0("Help"),"Help");
 
             // status area
-            bgApps = Status(Glyph(""), ShowBackgroundApps, "Background Apps");
+            bgApps = Status(Symbol(14, 3, "M0,1.5 A1.5,1.5 0 1 0 3,1.5 A1.5,1.5 0 1 0 0,1.5 Z M5.5,1.5 A1.5,1.5 0 1 0 8.5,1.5 A1.5,1.5 0 1 0 5.5,1.5 Z M11,1.5 A1.5,1.5 0 1 0 14,1.5 A1.5,1.5 0 1 0 11,1.5 Z"), ShowBackgroundApps, "Background Apps");
             right.Children.Add(bgApps);
             Border sound = null;
-            sound = Status(Glyph(""), () => SoundPanel.Toggle(sound), "Sound");
+            sound = Status(Symbol(17, 14, "M0,5 Q0,4 1,4 H3 L7,0.8 Q8,0 8,1.3 V12.7 Q8,14 7,13.2 L3,10 H1 Q0,10 0,9 Z M10,4 Q12.9,7 10,10 L11.1,11 Q14.9,7 11.1,3 Z M12.6,1.4 Q18,7 12.6,12.6 L13.7,13.6 Q20,7 13.7,0.4 Z"), () => SoundPanel.Toggle(sound), "Sound");
             right.Children.Add(sound);
             batteryButton = Status(Battery(), () => App.OpenSettings("Battery"), "Battery");
             right.Children.Add(batteryButton);
-            Border network = null;
             network = Status(net, () => WifiPanel.Toggle(network), "Wi-Fi");
             right.Children.Add(network);
-            spotlightItem = Status(Glyph(""), App.ToggleSpotlight, "Spotlight");
+            spotlightItem = Status(Symbol(14, 14, "M10.2,5.6 A4.6,4.6 0 1 1 1,5.6 A4.6,4.6 0 1 1 10.2,5.6 Z M9,9 L13,13", 1.7), App.ToggleSpotlight, "Spotlight");
             right.Children.Add(spotlightItem);
             // While a Focus is on, its symbol sits next to Control Center, as on macOS.
             focusItem = Status(focusGlyph, () => { var cm = FocusMode.Menu(); cm.PlacementTarget = focusItem; cm.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; cm.HorizontalOffset = -12; cm.IsOpen = true; }, "Focus");
@@ -170,10 +123,12 @@ namespace OpenDock
             date = Status(clock, () => ClockPanel.Toggle(date), null);
             right.Children.Add(date);
 
-            var root = new Grid { Effect = glow };
+            var root = new Grid { Effect = glow, UseLayoutRounding = true };
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Display);
             root.Children.Add(menu);
             root.Children.Add(right);
-            Content = root;
+            Content = root; GlassRim.Bar(root);
+            ApplyDensity();
 
             SourceInitialized += delegate
             {
@@ -192,7 +147,11 @@ namespace OpenDock
             var lookSlow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             lookSlow.Tick += delegate { Look(); };
             lookSlow.Start();
-            ContentRendered += delegate { Look(); };
+            ContentRendered += delegate
+            {
+                Look();
+                Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(WifiPanel.Warm));
+            };
             SetName("Finder");
 
             var minute = new DispatcherTimer();
@@ -204,9 +163,20 @@ namespace OpenDock
             slow.Start();
             UpdateStatus();
             ShowSpotlight();
-            Closed+=delegate { minute.Stop(); slow.Stop(); lookSlow.Stop(); lookSoon.Stop(); App.ScreenChanged-=lookLater; Settings.Changed-=OnSettings; App.ForegroundChanged-=OnForeground; Wallpaper.Changed-=Recolor; if(Bar!=null) Bar.Remove(); };
+            Closed+=delegate { CloseBackgroundMenu(); minute.Stop(); slow.Stop(); lookSlow.Stop(); lookSoon.Stop(); App.ScreenChanged-=lookLater; Settings.Changed-=OnSettings; App.ForegroundChanged-=OnForeground; Wallpaper.Changed-=Recolor; if(Bar!=null) Bar.Remove(); };
         }
-        void OnSettings() { Height=H; Place(); Island.Place(); ShowSpotlight(); }
+        void ApplyDensity()
+        {
+            bool compact = H < 24;
+            FontSize = compact ? 13 : 13.5;
+            menu.FontFamily = Theme.Font;
+            menu.FontSize = FontSize;
+            Resources["BarHeaderPadding"] = new Thickness(9, compact ? 0 : 2, 9, compact ? 0 : 2);
+            Resources["BarHeaderMargin"] = new Thickness(0, compact ? 1 : 3, 0, compact ? 1 : 3);
+            foreach (var icon in right.Children.OfType<Border>())
+                icon.Margin = new Thickness(1, compact ? 1 : 3, 1, compact ? 1 : 3);
+        }
+        void OnSettings() { Height=H; ApplyDensity(); Place(); Island.Place(); ShowSpotlight(); }
 
         void ShowSpotlight()
         {
@@ -259,6 +229,10 @@ namespace OpenDock
         {
             bool light = backdropLight ?? Wallpaper.TopIsLight;
             fg = light ? Theme.B("#E6000000") : Brushes.White;
+            // A very light wash keeps the wallpaper visible without a live blur pass.
+            Background = light
+                ? new LinearGradientBrush(Color.FromArgb(60,255,255,255), Color.FromArgb(32,255,255,255), 90)
+                : new LinearGradientBrush(Color.FromArgb(62,8,9,18), Color.FromArgb(35,8,9,18), 90);
             glow.Color = light ? Colors.White : Colors.Black;
             Foreground = fg;
             menu.Foreground = fg;
@@ -288,22 +262,47 @@ namespace OpenDock
                 batteryText.Visibility = ps.ACLineStatus == 1 ? Visibility.Collapsed : Visibility.Visible;
                 batteryButton.ToolTip = ps.BatteryLifePercent + "%" + (ps.ACLineStatus == 1 ? " — charging" : "");
             }
-            bool wifi = false, any = false;
-            try
+            UpdateNetwork();
+        }
+
+        bool checkingNetwork;
+        async void UpdateNetwork()
+        {
+            if (checkingNetwork) return;
+            checkingNetwork = true;
+            int kind;
+            try { kind = await System.Threading.Tasks.Task.Run((Func<int>)NetworkKind); }
+            catch { return; }
+            finally { checkingNetwork = false; }
+            bool wifi = kind == 2, any = kind != 0;
+            if (kind == networkKind) return;
+            networkKind = kind;
+            network.ToolTip = wifi ? "Wi-Fi" : any ? "Network" : "Offline";
+            net.Children.Clear();
+            if (wifi)
+                net.Children.Add(Symbol(17, 13, "M0,3.3 Q8.5,-3.3 17,3.3 L15.2,5.3 Q8.5,0.1 1.8,5.3 Z M3.1,6.7 Q8.5,2.5 13.9,6.7 L12.1,8.7 Q8.5,6 4.9,8.7 Z M6.2,10.1 Q8.5,8.2 10.8,10.1 L8.5,12.8 Z"));
+            else if (any)
+                net.Children.Add(Symbol(16, 12, "M5,1 L1,6 5,11 M11,1 L15,6 11,11 M8,6 L8.1,6", 1.7));
+            else
+                net.Children.Add(Symbol(15, 14, "M1,3 Q7.5,-2 14,3 M3.7,6 Q7.5,3 11.3,6 M6,9 Q7.5,8 9,9 M1,0 L14,13", 1.55));
+        }
+
+        static int NetworkKind()
+        {
+            bool any = false;
+            foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
             {
-                foreach (var n in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback && n.NetworkInterfaceType != NetworkInterfaceType.Tunnel))
-                {
-                    any = true;
-                    if (n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) wifi = true;
-                }
+                if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    n.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                if (n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) return 2;
+                any = true;
             }
-            catch { }
-            net.Text = wifi ? "" : any ? "" : "";
+            return any ? 1 : 0;
         }
 
         // ---------- active app ----------
 
-        void OnForeground(IntPtr h)
+        internal void OnForeground(IntPtr h)
         {
             h = Native.GetAncestor(h, 2);
             if (h == IntPtr.Zero) return;
@@ -312,6 +311,7 @@ namespace OpenDock
             if (pid == (uint)Process.GetCurrentProcess().Id)
             {
                 var w = HwndSource.FromHwnd(h);
+                if (w != null && w.RootVisual is DesktopWindow) { commandTarget=h; SetName("Finder"); return; }
                 if (w != null && w.RootVisual is MacWindow) { commandTarget=h; SetName(w.RootVisual is FinderWindow?"Finder":((Window)w.RootVisual).Title); }
                 return;
             }
@@ -319,7 +319,7 @@ namespace OpenDock
             if (cls == "Shell_TrayWnd" || cls.StartsWith("Windows.UI.Core") || cls == "XamlExplorerHostIslandWindow") return;
             commandTarget=h;
             string exe = Windows.ExeOf(h);
-            if (exe == null) return;
+            if (exe == null) { SetName(Native.WindowText(h)); return; }
             if (exe.EndsWith("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
             {
                 var a = Apps.ById(Native.WindowAumid(h) ?? "");
@@ -334,48 +334,90 @@ namespace OpenDock
             appName.Text = current.Length > 30 ? current.Substring(0, 29) + "…" : current;
         }
 
+        readonly System.Collections.Generic.Dictionary<IntPtr,uint> hiddenApps =
+            new System.Collections.Generic.Dictionary<IntPtr,uint>();
+
+        static uint OwnerPid(IntPtr h)
+        {
+            uint pid;
+            return Native.GetWindowThreadProcessId(h,out pid)==0 ? 0 : pid;
+        }
+
+        void HideAppWindow(IntPtr h)
+        {
+            uint pid=OwnerPid(h);
+            if(pid==0 || Native.IsIconic(h)) return;
+            hiddenApps[h]=pid;
+            Native.ShowWindow(h,Native.SW_MINIMIZE);
+        }
+
         void BuildAppMenu()
         {
             appMenu.Items.Clear();
-            string exe = TargetExe();
-            IntPtr target=TargetHandle(); uint pid; Native.GetWindowThreadProcessId(target,out pid); bool own=pid==(uint)Process.GetCurrentProcess().Id;
-            Func<WinInfo, bool> mine = w => own?w.Hwnd==target:exe != null && string.Equals(w.Exe, exe, StringComparison.OrdinalIgnoreCase);
-            var related=own?new[]{target}:App.Wins.Where(mine).Select(w=>w.Hwnd).ToArray();
-            appMenu.Items.Add(Cmd("About " + current, null, () => { if (exe != null) App.ShowInFinder(exe); }, exe != null));
+            var target=TargetHandle();
+            string name=current, exe=TargetExe();
+            string app=(System.IO.Path.GetFileNameWithoutExtension(exe)??"").ToLowerInvariant();
+            uint pid=OwnerPid(target);
+            bool own=pid==(uint)Process.GetCurrentProcess().Id;
+            string cls=Native.ClassName(target);
+            bool desktop=cls=="Progman" || cls=="WorkerW" || (own && HwndSource.FromHwnd(target)!=null && HwndSource.FromHwnd(target).RootVisual is DesktopWindow);
+            bool valid=pid!=0 && !desktop && AppWindow(target);
+            bool single=own || exe==null || app=="explorer" || app=="applicationframehost";
+            Func<WinInfo,bool> mine=w=>w.Hwnd==target || (!single && exe!=null && string.Equals(w.Exe,exe,StringComparison.OrdinalIgnoreCase));
+            var related=App.Wins.Where(mine).Select(w=>w.Hwnd).Concat(new[]{target}).Distinct()
+                .ToDictionary(h=>h,h=>OwnerPid(h));
+            Action<Action<IntPtr>> each=act=>{
+                foreach(var pair in related)
+                    if(pair.Value!=0 && OwnerPid(pair.Key)==pair.Value) act(pair.Key);
+            };
+            appMenu.Items.Add(Cmd("About "+name,null,()=>{
+                string info=name;
+                try {
+                    var version=FileVersionInfo.GetVersionInfo(exe);
+                    info=version.CompanyName+"\nVersion "+(version.ProductVersion??version.FileVersion??"unavailable");
+                } catch { info=exe??name; }
+                Sheet.Tell(null,"About "+name,info);
+            }));
             appMenu.Items.Add(new Separator());
-            appMenu.Items.Add(Cmd("Settings…", null, App.OpenSettings));
+            if(own || desktop) appMenu.Items.Add(Cmd("Settings…",null,App.OpenSettings));
+            else if(app=="spotify")
+                appMenu.Items.Add(Cmd("Settings…","Ctrl+P",()=>{ if(OwnerPid(target)==pid) SendTo(target,new byte[]{0x11,0x50}); },valid));
+            else if(app=="code" || app=="codex")
+                appMenu.Items.Add(Cmd("Settings…","Ctrl+,",()=>{ if(OwnerPid(target)==pid) SendTo(target,new byte[]{0x11,0xBC}); },valid));
+            else if(app=="chrome" || app=="msedge")
+                appMenu.Items.Add(Cmd("Settings…",null,()=>Launcher.Open(exe,app=="chrome"?"chrome://settings/":"edge://settings/")));
+            else appMenu.Items.Add(Cmd("Manage apps…",null,()=>Launcher.Open("ms-settings:appsfeatures")));
             appMenu.Items.Add(new Separator());
-            appMenu.Items.Add(Cmd("Hide " + current, null, () => { foreach (var h in related) Native.ShowWindow(h, Native.SW_MINIMIZE); }, exe != null));
-            appMenu.Items.Add(Cmd("Hide Others", null, () => { foreach (var w in App.Wins.Where(w => !mine(w))) Native.ShowWindow(w.Hwnd, Native.SW_MINIMIZE); }));
-            appMenu.Items.Add(Cmd("Show All", null, () => { foreach (var w in App.Wins.Where(w => Native.IsIconic(w.Hwnd))) Native.ShowWindow(w.Hwnd, Native.SW_SHOWNOACTIVATE); }));
+            appMenu.Items.Add(Cmd("Hide "+name,null,()=>each(HideAppWindow),valid));
+            appMenu.Items.Add(Cmd("Hide Others",null,()=>{
+                foreach(var w in App.Wins.Where(w=>!mine(w)).ToArray()) HideAppWindow(w.Hwnd);
+                if(valid && OwnerPid(target)==pid) Native.Activate(target);
+            },valid || desktop));
+            appMenu.Items.Add(Cmd("Show All",null,()=>{
+                foreach(var pair in hiddenApps.ToArray())
+                    if(OwnerPid(pair.Key)==pair.Value && Native.IsIconic(pair.Key)) Native.ShowWindow(pair.Key,Native.SW_SHOWNOACTIVATE);
+                hiddenApps.Clear();
+            },hiddenApps.Count>0));
             appMenu.Items.Add(new Separator());
-            appMenu.Items.Add(Cmd("Quit " + current, "Alt+F4", () => { foreach (var h in related) Native.PostMessage(h, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }, exe != null));
+            appMenu.Items.Add(Cmd((single?"Close ":"Quit ")+name,"Alt+F4",()=>each(h=>Native.RequestClose(h)),valid));
         }
-        void ShowBackgroundApps()
+        BackgroundAppsWindow backgroundMenu;
+        bool CloseBackgroundMenu()
         {
-            var cm = new ContextMenu { PlacementTarget = bgApps, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom, HorizontalOffset = -12 };
-            cm.Items.Add(new MenuItem { Header = "Background Apps", IsEnabled = false });
-            cm.Items.Add(new Separator());
-            var apps = Tray.Running();
-            if (apps.Count == 0) cm.Items.Add(new MenuItem { Header = "No background apps running", IsEnabled = false });
-            foreach (var a in apps)
-            {
-                var app = a;
-                // Each app opens a submenu (hover or click) with OpenDock's own options for it.
-                var mi = new MenuItem { Header = a.Name, Icon = new Image { Source = a.Icon, Width = 16, Height = 16 } };
-                mi.Items.Add(Cmd("Open", null, app.Open));
-                if (app.Exe != null && app.Exe.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0) mi.Items.Add(Cmd("Show in Finder", null, () => App.ShowInFinder(app.Exe)));
-                mi.Items.Add(new Separator());
-                mi.Items.Add(Cmd("Close", null, app.Quit));
-                mi.Items.Add(Cmd("Force Close…", null, () =>
-                {
-                    if (Sheet.Confirm(null, "Force close " + app.Name + "?", "Unsaved work in it will be lost.", "Force Close")) app.Kill();
-                }));
-                cm.Items.Add(mi);
-            }
-            cm.Items.Add(new Separator());
-            cm.Items.Add(Cmd("Windows Tray Icons…", null, Taskbar.OpenTrayFlyout));
-            cm.IsOpen = true;
+            if(backgroundMenu==null) return false;
+            backgroundMenu.Close();
+            return true;
+        }
+
+        internal void ShowBackgroundApps()
+        {
+            if(CloseBackgroundMenu() || !bgApps.IsLoaded) return;
+            var panel=new BackgroundAppsWindow(bgApps);
+            backgroundMenu=panel;
+            panel.Closed+=delegate { if(backgroundMenu==panel) backgroundMenu=null; };
+            var p=bgApps.PointToScreen(new Point(bgApps.ActualWidth/2,bgApps.ActualHeight));
+            panel.OpenAt(new Point(p.X/App.Dpi,p.Y/App.Dpi),DisplayLayout.Dip(DisplayLayout.Selected.Bounds));
+            panel.LoadApps();
         }
 
         static string TargetExe()
@@ -384,21 +426,25 @@ namespace OpenDock
             return h != IntPtr.Zero && Native.IsWindow(h) ? Windows.ExeOf(h) : null;
         }
 
-        static void Target(Action<IntPtr> a)
-        {
-            var h = TargetHandle();
-            if (h != IntPtr.Zero && Native.IsWindow(h)) a(h);
-        }
+
 
         // Menu commands are delivered as the matching keyboard shortcut to the app you were using.
-        static void SendTo(byte[] vks)
+        static void SendTo(IntPtr h, byte[] vks)
         {
-            var h = TargetHandle();
             if (h == IntPtr.Zero || !Native.IsWindow(h)) return;
-            Native.Activate(h);
-            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
-            t.Tick += delegate { t.Stop(); if(Native.GetAncestor(Native.GetForegroundWindow(),2)==h) Native.SendKeys(vks); };
-            t.Start();
+            uint pid=OwnerPid(h);
+            Application.Current.Dispatcher.BeginInvoke(new Action(()=>{
+                if(pid==0 || OwnerPid(h)!=pid)return;
+                Native.Activate(h);
+                int attempts=0;
+                var t=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(35)};
+                t.Tick+=delegate{
+                    if(OwnerPid(h)!=pid || ++attempts>8){t.Stop();return;}
+                    if(Native.GetAncestor(Native.GetForegroundWindow(),2)!=h || Native.IsIconic(h))return;
+                    t.Stop();Native.SendKeys(vks);
+                };
+                t.Start();
+            }),DispatcherPriority.Background);
         }
         internal static IntPtr TargetHandle() { return Native.IsWindow(commandTarget)?commandTarget:App.LastForeground; }
 
@@ -425,13 +471,25 @@ namespace OpenDock
             return mi;
         }
 
-        static MenuItem Keys(string text, string gesture, params byte[] vks) { return Cmd(text, gesture, () => SendTo(vks)); }
 
-        static TextBlock Glyph(string g) { return new TextBlock { Text = g, FontFamily = Theme.Glyphs, FontSize = 15, VerticalAlignment = VerticalAlignment.Center }; }
+        Path Symbol(double width, double height, string data, double stroke = 0)
+        {
+            var geometry = Geometry.Parse(data);
+            geometry.Freeze();
+            var icon = new Path {
+                Width = width, Height = height, Data = geometry, Stretch = Stretch.Uniform,
+                VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+                StrokeThickness = stroke, StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round
+            };
+            icon.SetBinding(stroke > 0 ? Shape.StrokeProperty : Shape.FillProperty,
+                new System.Windows.Data.Binding("Foreground") { Source = this });
+            return icon;
+        }
 
         Border Status(UIElement content, Action click, string tip)
         {
-            var b = new Border { Child = content, Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(1, 3, 1, 3), CornerRadius = new CornerRadius(5), Background = Brushes.Transparent, ToolTip = tip };
+            var b = new Border { Child = content, Padding = new Thickness(6, 0, 6, 0), Margin = new Thickness(1, 3, 1, 3), CornerRadius = new CornerRadius(5), Background = Brushes.Transparent, ToolTip = tip };
             b.MouseEnter += delegate { b.Background = Theme.B("#26FFFFFF"); };
             b.MouseLeave += delegate { b.Background = Brushes.Transparent; };
             b.MouseLeftButtonUp += delegate { click(); };

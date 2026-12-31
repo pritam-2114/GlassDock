@@ -111,7 +111,7 @@ namespace OpenDock
             {
                 for (int i = 0; i < 24; i += 4) Marshal.WriteInt32(mem, i, 0);
                 Marshal.WriteInt32(mem, 0, size);
-                return SHQueryRecycleBin(null, mem) == 0 ? Marshal.ReadInt64(mem, at) : 0;
+                return SHQueryRecycleBin(null, mem) == 0 ? Marshal.ReadInt64(mem, at) : -1;
             }
             finally { Marshal.FreeHGlobal(mem); }
         }
@@ -134,14 +134,15 @@ namespace OpenDock
             var op32 = new SHFILEOP32 { hwnd = owner, wFunc = 3, pFrom = from, fFlags = flags };
             return SHFileOperation32(ref op32);
         }
-        // Shift+Delete: gone for good, not into the Recycle Bin. Windows asks first (no NOCONFIRMATION).
+        // Shift+Delete: gone for good, not into the Recycle Bin. The Finder sheet already confirmed the selection.
         public static int DeleteFilesPermanently(IntPtr owner, IEnumerable<string> paths)
         {
             string from = string.Concat(paths.Select(p => p + "\0")) + "\0";
-            const ushort flags = 0x4000 /* WANTNUKEWARNING */;
-            if (IntPtr.Size == 8) { var op = new SHFILEOP64 { hwnd = owner, wFunc = 3 /* FO_DELETE */, pFrom = from, fFlags = flags }; return SHFileOperation64(ref op); }
+            const ushort flags = 0x2414; // no connected items, no error UI, confirmed, silent
+            if (IntPtr.Size == 8) { var op = new SHFILEOP64 { hwnd = owner, wFunc = 3 /* FO_DELETE */, pFrom = from, fFlags = flags }; int result=SHFileOperation64(ref op);return op.fAnyOperationsAborted!=0?-1:result; }
             var op32 = new SHFILEOP32 { hwnd = owner, wFunc = 3, pFrom = from, fFlags = flags };
-            return SHFileOperation32(ref op32);
+            int result32=SHFileOperation32(ref op32);
+            return op32.fAnyOperationsAborted!=0?-1:result32;
         }
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHEmptyRecycleBin(IntPtr h, string root, uint flags);
 
@@ -203,6 +204,23 @@ namespace OpenDock
             GetClassName(h, sb, 256);
             return sb.ToString();
         }
+
+        internal static bool Elevated(uint pid)
+        {
+            IntPtr p = OpenProcess(0x1000 /* QUERY_LIMITED_INFORMATION */, false, pid);
+            if (p == IntPtr.Zero) return true;   // can't even look: treat as off limits
+            try
+            {
+                IntPtr tok;
+                if (!OpenProcessToken(p, 0x0008 /* TOKEN_QUERY */, out tok)) return true;
+                try { int elevated, len; return GetTokenInformation(tok, 20 /* TokenElevation */, out elevated, 4, out len) && elevated != 0 && !meElevated; }
+                finally { CloseHandle(tok); }
+            }
+            finally { CloseHandle(p); }
+        }
+        static readonly bool meElevated = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr p, uint access, out IntPtr token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int len, out int ret);
 
         public static string ProcessPath(uint pid)
         {
@@ -268,6 +286,17 @@ namespace OpenDock
             int ex = GetWindowLong(h, GWL_EXSTYLE) | WS_EX_TOOLWINDOW;
             if (noActivate) ex |= WS_EX_NOACTIVATE;
             SetWindowLong(h, GWL_EXSTYLE, ex & ~WS_EX_APPWINDOW);
+        }
+
+        // Use the title-bar command first so Windows applies its normal close semantics.
+        public static bool RequestClose(IntPtr h)
+        {
+            if(h==IntPtr.Zero || !IsWindow(h)) return false;
+            string cls=ClassName(h);
+            if(cls=="Progman" || cls=="WorkerW" || cls=="Shell_TrayWnd" || cls=="Shell_SecondaryTrayWnd") return false;
+            AppEffects.ClosingFromDock(h);
+            return PostMessage(h,0x0112,(IntPtr)0xF060,IntPtr.Zero) ||
+                   PostMessage(h,WM_CLOSE,IntPtr.Zero,IntPtr.Zero);
         }
 
         public static void SendKeys(params byte[] vks)

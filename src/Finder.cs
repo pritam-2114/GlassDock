@@ -57,7 +57,7 @@ namespace OpenDock
             Activated += delegate { Paint(true); };
             Deactivated += delegate { Paint(false); };
             // OpenDock's own switch only: many PCs have Windows' animation effects off, which would leave it never playing
-            SourceInitialized += delegate { if (Settings.OpenAnimation && WindowState == WindowState.Normal) zooming = Cloak(true); };
+            SourceInitialized += delegate { if (Settings.OpenAnimation && WindowState != WindowState.Minimized) zooming = Cloak(true); };
             ContentRendered += delegate { if (zooming) ZoomOpen(); };
             SourceInitialized += delegate
             {
@@ -115,7 +115,16 @@ namespace OpenDock
         // Closing: a picture taken as it closes sinks back and fades where the window was.
         void CloseEffect(bool closed)
         {
-            if (!closed) { closingShot = Settings.CloseAnimation && IsVisible && WindowState == WindowState.Normal && !WindowFx.Busy ? WindowFx.Snapshot(this) : null; closingFrame = WindowFx.Frame(this); return; }
+            if (!closed)
+            {
+                closingShot=null;
+                if (Settings.CloseAnimation && IsVisible && WindowState != WindowState.Minimized && WindowFx.Prepare())
+                {
+                    try { closingFrame=WindowFx.Frame(this); closingShot=WindowFx.Snapshot(this); }
+                    catch (Exception ex) { App.Log(ex); }
+                }
+                return;
+            }
             if (closingShot != null) WindowFx.Close(closingShot, closingFrame);
             closingShot = null;
         }
@@ -160,24 +169,43 @@ namespace OpenDock
         public void AnimatedMinimize()
         {
             if (WindowState == WindowState.Minimized) return;
-            if (!Settings.MinimizeAnimation || WindowFx.Busy || !IsVisible) { WindowState = WindowState.Minimized; return; }
-            var shot = WindowFx.Snapshot(this);
-            var from = WindowFx.Frame(this);
-            var icon = IconTarget();
-            // The real window stays put until the effect's first frame covers it: no blink.
-            WindowFx.Minimize(shot, from, icon, false, Settings.MinimizeEffect == 0, () => { Cloak(true); WindowState = WindowState.Minimized; }, () => Cloak(false));
+            if (!Settings.MinimizeAnimation || !IsVisible || !WindowFx.Prepare()) { WindowState = WindowState.Minimized; return; }
+            Transfer(false);
         }
 
         void PlayRestore()
         {
+            if(!IsVisible || WindowState==WindowState.Minimized || !WindowFx.Prepare()){Cloak(false);return;}
             UpdateLayout();
-            WindowFx.Minimize(WindowFx.Snapshot(this), WindowFx.Frame(this), IconTarget(), true, Settings.MinimizeEffect == 0, null, () => Cloak(false));
+            Transfer(true);
+        }
+
+        void Transfer(bool restore)
+        {
+            var motion=new WindowFx.Transfer { Target=new WindowInteropHelper(this).Handle };
+            var visibleState=WindowState;
+            Action done=()=>{
+                if(!IsVisible)return;
+                if(restore!=motion.Reversed)
+                {
+                    if(WindowState==WindowState.Minimized)WindowState=visibleState;
+                    Cloak(false); Activate();
+                }
+                else { WindowState=WindowState.Minimized; Cloak(false); }
+            };
+            Action hide=()=>{ if(IsVisible){Cloak(true);WindowState=WindowState.Minimized;} };
+            try
+            {
+                WindowFx.Minimize(WindowFx.Snapshot(this),WindowFx.Frame(this),IconTarget(),restore,
+                    Settings.MinimizeEffect==0,restore?null:hide,done,transfer:motion);
+            }
+            catch(Exception ex){App.Log(ex);done();}
         }
 
         public void AnimatedZoom()
         {
             var target = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-            if (!Settings.MinimizeAnimation || WindowFx.Busy || !IsVisible) { WindowState = target; return; }
+            if (!Settings.MinimizeAnimation || !IsVisible || !WindowFx.Prepare()) { WindowState = target; return; }
             var shot = WindowFx.Snapshot(this);
             var from = WindowFx.Frame(this);
             Cloak(true);
@@ -197,8 +225,9 @@ namespace OpenDock
         void ZoomOpen()
         {
             zooming = false;
-            if (ActualWidth < 1 || ActualHeight < 1 || WindowFx.Busy) { Cloak(false); return; }
-            WindowFx.Open(WindowFx.Snapshot(this), WindowFx.Frame(this), () => Cloak(false));
+            if (ActualWidth < 1 || ActualHeight < 1 || !WindowFx.Prepare()) { Cloak(false); return; }
+            try { WindowFx.Open(WindowFx.Snapshot(this), WindowFx.Frame(this), () => Cloak(false)); }
+            catch (Exception ex) { Cloak(false); App.Log(ex); }
         }
 
         // macOS 27's window buttons are drops of Liquid Glass: a glossy bead with a highlight on top. Pressed, a
@@ -209,12 +238,12 @@ namespace OpenDock
         {
             if (WindowLights.On)
             {
-                var own = ownLights = new WindowLights(WindowLights.Diameter, new[] { 0, 1, 2 }) { Margin = new Thickness(19, 19, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+                var own = ownLights = new WindowLights(WindowLights.Diameter, WindowLights.Order) { Margin = Settings.MacTop ? new Thickness(19, 19, 0, 0) : new Thickness(12, 0, 15, 0), HorizontalAlignment = Settings.MacTop ? HorizontalAlignment.Left : HorizontalAlignment.Right, VerticalAlignment = Settings.MacTop ? VerticalAlignment.Top : VerticalAlignment.Center };
                 WindowChrome.SetIsHitTestVisibleInChrome(own, true);
                 own.Press += which => { if (which == 0) CloseFromChrome(); else if (which == 1) MinimizeFromChrome(); else ZoomFromChrome(); };
                 own.Tiles += () => TileMenu(own);
                 own.Finger += () => GrowLights(own, true);
-                own.RenderTransform = lightsScale; own.RenderTransformOrigin = new Point(0, 0);
+                own.RenderTransform = lightsScale; own.RenderTransformOrigin = new Point(Settings.MacTop ? 0 : 1, 0);
                 own.PreviewTouchDown += delegate { GrowLights(own, true); };
                 own.TouchUp += delegate { lightsShrink.Stop(); lightsShrink.Start(); };
                 own.TouchLeave += delegate { lightsShrink.Stop(); lightsShrink.Start(); };
@@ -515,13 +544,20 @@ namespace OpenDock
             var sideGrid = new Grid();
             sideGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
             sideGrid.RowDefinitions.Add(new RowDefinition());
-            sideGrid.Children.Add(TrafficLights());
+            if (Settings.MacTop) sideGrid.Children.Add(TrafficLights());
+            else sideGrid.RowDefinitions[0].Height = new GridLength(18);
             side.ItemTemplate = (DataTemplate)Application.Current.Resources["SideRow"];
             side.ItemContainerStyle = (Style)Application.Current.Resources["Bare"];
             side.Background = Brushes.Transparent; side.BorderThickness = new Thickness(0);
             ScrollViewer.SetHorizontalScrollBarVisibility(side, ScrollBarVisibility.Disabled);
             ScrollViewer.SetVerticalScrollBarVisibility(side, ScrollBarVisibility.Hidden);   // macOS: scrolls, no bar
+            // The top rows overlap the draggable caption on compact layouts.
+            WindowChrome.SetIsHitTestVisibleInChrome(side,true);
             side.ItemsSource = Sidebar();
+            side.PreviewMouseLeftButtonDown+=(sender,e)=>{
+                var row=SideUnder(e.OriginalSource);
+                if(row!=null && row.Path==RecentsLocation && path==RecentsLocation){filter.Clear();Load();}
+            };
             side.SelectionChanged += delegate
             {
                 var s = side.SelectedItem as SideEntry;
@@ -543,6 +579,13 @@ namespace OpenDock
             main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
             // the toolbar: glass capsules floating over the window, as in macOS 26
             var toolbar = new DockPanel { LastChildFill = true, Margin = new Thickness(6, 10, 12, 0), VerticalAlignment = VerticalAlignment.Top };
+            if (!Settings.MacTop)
+            {
+                var buttons = TrafficLights();
+                buttons.Margin = new Thickness(12, 0, 3, 0);
+                DockPanel.SetDock(buttons, Dock.Right);
+                toolbar.Children.Add(buttons);
+            }
             back = Tool("", () => Back());
             forward = Tool("", () => Forward());
             toolbar.Children.Add(Capsule(back, forward));
@@ -701,7 +744,7 @@ namespace OpenDock
             foldersChanged=delegate { if(paneClosed) return; side.ItemsSource = Sidebar(); Load(); }; FolderLook.Changed += foldersChanged; Theme.Changed += foldersChanged;
 
             selectAfterLoad = select;
-            Go(start==AppsLocation||start==TrashLocation||Directory.Exists(start)?start:Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), false);
+            Go(start==AppsLocation||start==TrashLocation||start==RecentsLocation||Directory.Exists(start)?start:Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), false);
             if(host==null) InitWorkspace();
         }
 
@@ -899,7 +942,9 @@ namespace OpenDock
         bool NavigateAddress()
         {
             string target = Environment.ExpandEnvironmentVariables(address.Text.Trim().Trim('"'));
-            if (target.Equals("Applications", StringComparison.OrdinalIgnoreCase) || target == AppsLocation) target = AppsLocation;
+            if(target.Equals("Recents",StringComparison.OrdinalIgnoreCase)||target==RecentsLocation)target=RecentsLocation;
+            else if(target.Equals("Trash",StringComparison.OrdinalIgnoreCase)||target==TrashLocation)target=TrashLocation;
+            else if (target.Equals("Applications", StringComparison.OrdinalIgnoreCase) || target == AppsLocation) target = AppsLocation;
             else
             {
                 try
@@ -966,7 +1011,17 @@ namespace OpenDock
             if (TagOf(path) >= 0) { Fill(TaggedEntries(TagOf(path)), id); return; }
             if (path == PhotosLocation) { Task.Run(() => PhotoEntries()).ContinueWith(t => { if (!t.IsFaulted) Fill(t.Result, id); }, TaskScheduler.FromCurrentSynchronizationContext()); return; }
             if (path == TrashLocation) { Task.Run(() => TrashEntries()).ContinueWith(t => { if (!t.IsFaulted) Fill(t.Result, id); }, TaskScheduler.FromCurrentSynchronizationContext()); return; }
-            if (path == RecentsLocation) { Task.Run(() => RecentEntries()).ContinueWith(t => { if (!t.IsFaulted) Fill(t.Result, id); }, TaskScheduler.FromCurrentSynchronizationContext()); return; }
+            if(path==RecentsLocation){
+                status.Text="Loading recent files…";
+                if(recentLoad==null || recentLoad.IsCompleted)recentLoad=RecentFilesAsync();
+                recentLoad.ContinueWith(t=>Dispatcher.BeginInvoke(new Action(()=>{
+                    if(id!=loadId || paneClosed)return;
+                    if(t.IsFaulted){ App.Log(t.Exception);status.Text="Couldn’t load recent files. Click Recents to retry.";return; }
+                    try{Fill(t.Result,id);}catch(Exception err){App.Log(err);status.Text="Unable to display recent files.";return;}
+                    if(t.Result.Count==0)status.Text="No recent files available";
+                })));
+                return;
+            }
             string dir = path;
             bool showHidden = Settings.ShowHiddenFiles; int sort = Settings.FinderOrder;
             Task.Run(() =>
@@ -1307,7 +1362,7 @@ namespace OpenDock
             if (columnsView) return false;   // Columns has its own keys
             if (path == TrashLocation)
             {
-                if (e.Key == Key.Delete && (mod == ModifierKeys.None || mod == ModifierKeys.Shift)) { TrashAct("delete"); return true; }   // in the Trash: gone for good (Windows asks)
+                if (e.Key == Key.Delete && (mod == ModifierKeys.None || mod == ModifierKeys.Shift)) { TrashAct("delete"); return true; }   // in the Trash: confirm in Finder
                 return false;
             }
             if (path == AppsLocation) return false;
@@ -1325,12 +1380,13 @@ namespace OpenDock
         {
             items = items.Where(p => File.Exists(p) || Directory.Exists(p)).ToList();
             if (items.Count == 0) return;
+            if(!Sheet.ConfirmDeletion(host??this,items.Count==1?"“"+System.IO.Path.GetFileName(items[0])+"”":items.Count+" selected items"))return;
             try
             {
                 using (App.Busy())
                 {
                     int err = Native.DeleteFilesPermanently(new WindowInteropHelper(host ?? this).Handle, items);
-                    if (err != 0 && err != 0x4C7 /* cancelled */) App.Log("Delete failed: 0x" + err.ToString("X"));
+                    if (err != 0 && err != 0x4C7 /* cancelled */) Sheet.Tell(host??this,"Finder","Windows couldn’t delete all selected items. Check the folder and try again.");
                 }
                 reloadSoon.Stop(); reloadSoon.Start();
             }
@@ -1640,7 +1696,8 @@ namespace OpenDock
             sideGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             sideGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             sideGrid.RowDefinitions.Add(new RowDefinition());
-            sideGrid.Children.Add(TrafficLights());
+            if (Settings.MacTop) sideGrid.Children.Add(TrafficLights());
+            else sideGrid.RowDefinitions[0].Height = new GridLength(16);
 
             var search = new TextBox { Background = Brushes.Transparent, BorderThickness = new Thickness(0), FontSize = 13, VerticalContentAlignment = VerticalAlignment.Center };
             search.SetResourceReference(ForegroundProperty, "Fg"); search.SetResourceReference(TextBox.CaretBrushProperty, "Fg");
@@ -1717,6 +1774,12 @@ namespace OpenDock
             titles.Children.Add(title); titles.Children.Add(subtitle);
             head.Children.Add(arrowPill); head.Children.Add(titles);
             main.Children.Add(head);
+            if (!Settings.MacTop)
+            {
+                head.Margin = new Thickness(16, 0, 82, 0);
+                head.ClipToBounds = true;
+                main.Children.Add(TrafficLights());
+            }
             Grid.SetRow(paneHost, 1);
             main.Children.Add(paneHost);
             Grid.SetColumn(main, 1);
@@ -2087,7 +2150,7 @@ namespace OpenDock
         {
             var bar = Group(body);
             AddSwitch(bar, "Show menu bar", Settings.ShowMenuBar, v => { Settings.ShowMenuBar = v; App.MenuBar.SetShown(v); });
-            AddSlider(bar, "Menu bar height", 24, 48, Settings.MenuBarHeight, v => Settings.MenuBarHeight = (int)Math.Round(v));
+            AddSlider(bar, "Menu bar height", MenuBarWindow.MinHeightDip, 48, Settings.MenuBarHeight, v => Settings.MenuBarHeight = (int)Math.Round(v));
             AddSwitch(bar, "Dynamic Island", Settings.DynamicIsland, v => Settings.DynamicIsland = v);
             InfoRow(bar, "Background Apps", "Click ^ in the menu bar");
 
@@ -2113,7 +2176,7 @@ namespace OpenDock
             AddSwitch(dock, "Use GlassDock's desktop icons and right-click menu (hide them all from the menu)", Settings.CustomDesktop, v => Settings.CustomDesktop = v);
             AddSwitch(dock, "Show Dock on every display", Settings.DockOnAllDisplays, v => Settings.DockOnAllDisplays = v);
             AddChoice(dock, "Menu bar / single Dock display", display, () => Settings.DisplayDevice = display.SelectedIndex == 0 ? "" : screens[display.SelectedIndex - 1].Device);
-            AddSwitch(dock, "Live glass (hides windows from screen capture)", Settings.LiveGlass, v => Settings.LiveGlass = v);
+            AddSwitch(dock, "Live glass over windows and desktop", Settings.LiveGlass, v => Settings.LiveGlass = v);
             // GlassDock shows in screenshots, Remote Desktop and the Snipping Tool by itself; this is for other remote-control and sharing apps
             AddSwitch(dock, "Always show GlassDock in screen sharing and remote control", Settings.ShowInCaptures, v => Settings.ShowInCaptures = v);
             // Finder as the PC's file manager: folders, drives and Win+E open in Finder (your account only; off undoes it exactly)
@@ -2123,6 +2186,7 @@ namespace OpenDock
             AddSwitch(dock, "Magnification", Settings.Magnify, v => Settings.Magnify = v);
             AddSlider(dock, "Magnified size", 48, 160, Settings.MagnifySize, v => Settings.MagnifySize = (int)v);
             AddSwitch(dock, "Automatically hide and show the Dock", Settings.AutoHide, v => Settings.AutoHide = v);
+            AddSwitch(dock, "Keep visible on desktop when auto-hide is on", Settings.KeepOnDesktop, v => Settings.KeepOnDesktop = v);
             AddSwitch(dock, "Animate opening applications", Settings.Bounce, v => Settings.Bounce = v);
             AddSwitch(dock, "Show indicators for open applications", Settings.Indicators, v => Settings.Indicators = v);
             AddSwitch(dock, "Show open apps that aren't in the Dock", Settings.ShowRunning, v => { Settings.ShowRunning = v; App.QueueRefresh(); });

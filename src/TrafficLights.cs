@@ -75,6 +75,39 @@ namespace OpenDock
 
         // Diagnostics: every light's picture of its title bar (what it shows under the lights), saved as lights-*.png beside
         // a lights.txt that says where each is and what state it is in.
+        internal static void Report()
+        {
+            try
+            {
+                var lines = new List<string>();
+                lines.Add("diameter=" + WindowLights.Diameter + " side=" + (Settings.MacTop ? "left" : "right") +
+                    " taskPin=" + App.Docks.Any(d=>d.TaskManagerPinned) + " taskWindow=" + App.Wins.Any(w=>Launcher.IsTaskManager(w.Exe)));
+                foreach (var win in App.Wins.Where(w => w.InternalKind == null && !Resting(w.Hwnd)))
+                {
+                    var h = win.Hwnd;
+                    LightsWindow overlay;
+                    var where = shown.TryGetValue(h, out overlay) ? overlay.Placement :
+                        !Wanted(h) ? "excluded" : probing.Contains(h) ? "checking" : "native";
+                    lines.Add(string.Format("{0} active={1} maximized={2} controls={3}",
+                        System.IO.Path.GetFileName(win.Exe), Native.GetForegroundWindow() == h, Native.IsZoomed(h), where));
+                }
+                System.IO.File.WriteAllLines(System.IO.Path.Combine(Settings.DataDir, "controls-status.txt"), lines);
+                var file = System.IO.Path.Combine(Settings.DataDir,"background-status.txt");
+                Task.Run(()=>{
+                    try {
+                        var apps=Tray.Discover();
+                        System.IO.File.WriteAllText(file,"tray="+apps.Count(a=>a.FromTray)+" background="+apps.Count(a=>a.BackgroundOnly)
+                            +" phoneEntries="+apps.Count(Tray.IsPhone)+" phoneReady="+Tray.PhoneRunning()
+                            +" rows="+apps.Count+" nativeMenus="+apps.Count(a=>a.TrayMenu!=null)
+                            +" memRows="+apps.Count(a=>a.Name=="Mem Reduct")
+                            +" memNative="+apps.Any(a=>a.Name=="Mem Reduct" && a.Detail!=null && a.TrayMenu!=null)
+                            +" phoneMenu="+apps.Any(a=>Tray.IsPhone(a) && a.TrayMenu!=null));
+                    } catch(Exception ex) { App.Log(ex); }
+                });
+            }
+            catch (Exception ex) { App.Log(ex); }
+        }
+
         public static void Dump()
         {
             try
@@ -136,7 +169,7 @@ namespace OpenDock
             KeyValuePair<bool, DateTime> known; var now = DateTime.UtcNow;
             if (offLimits.TryGetValue(pid, out known) && (now - known.Value).TotalSeconds < 30) return known.Key;
             if (offLimits.Count > 300) offLimits.Clear();
-            bool off = Elevated(pid);
+            bool off = Native.Elevated(pid);
             offLimits[pid] = new KeyValuePair<bool, DateTime>(off, now);
             return off;
         }
@@ -444,22 +477,6 @@ namespace OpenDock
             return unchecked((int)res.ToInt64());   // ((int)IntPtr throws on a 64-bit value an odd app might return)
         }
 
-        static bool Elevated(uint pid)
-        {
-            IntPtr p = Native.OpenProcess(0x1000 /* QUERY_LIMITED_INFORMATION */, false, pid);
-            if (p == IntPtr.Zero) return true;   // can't even look: treat as off limits
-            try
-            {
-                IntPtr tok;
-                if (!OpenProcessToken(p, 0x0008 /* TOKEN_QUERY */, out tok)) return true;
-                try { int elevated, len; return GetTokenInformation(tok, 20 /* TokenElevation */, out elevated, 4, out len) && elevated != 0 && !meElevated; }
-                finally { Native.CloseHandle(tok); }
-            }
-            finally { Native.CloseHandle(p); }
-        }
-        static readonly bool meElevated = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr p, uint access, out IntPtr token);
-        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int len, out int ret);
     }
 
     // macOS's Move & Resize panel, opened by holding the green button: big layout pictures you can tap with a
@@ -506,7 +523,7 @@ namespace OpenDock
             card.SetResourceReference(Border.BackgroundProperty, "MenuBg");
             card.SetResourceReference(Border.BorderBrushProperty, "MenuBorder");
             card.Opacity = 0;   // until it has its glass: then it springs in
-            Content = card;
+            Content = card; GlassRim.Panel(card);
             // Liquid Glass under a light tint, taken while the card is still invisible, then the spring
             ContentRendered += delegate
             {
@@ -611,7 +628,7 @@ namespace OpenDock
         readonly Ellipse[] dots = new Ellipse[3];
         readonly TextBlock[] marks = new TextBlock[3];
         static readonly Color[] On = { Color.FromRgb(0xFF, 0x5F, 0x57), Color.FromRgb(0xFE, 0xBC, 0x2E), Color.FromRgb(0x28, 0xC8, 0x40) };
-        const double D = 17, Gap = 9;   // bigger than a Mac's: they sit where Windows' wide buttons were
+        const double D = WindowLights.Diameter, Gap = 8;
         public const double RowWidth = 3 * D + 2 * Gap + 14;   // the lights plus their right margin, in DIPs
         bool hover, active = true;
         WindowLights own;                                  // the macOS 27 buttons (null: the beads above)
@@ -690,6 +707,8 @@ namespace OpenDock
         public bool Gone { get; private set; }
         public int Misses;          // lookups in a row that found no buttons (the window busy or mid-animation)
         public bool Covering { get { return shownOnce && !concealed; } }
+        internal string Placement { get { return !Covering ? "pending" : (head.Left ? "left" : "right")
+            + " row=" + Math.Round(row.ActualWidth) + "x" + Math.Round(row.ActualHeight) + " source=" + lastSource; } }
         public void Retry() { retry = true; }   // the buttons are to be looked for again at the next Check
         bool suspended;             // the window is resting: lights out of sight until it's back
 
@@ -826,7 +845,7 @@ namespace OpenDock
                 }
                 beads[i] = g;   // (Dress puts them in the row)
             }
-            row.MouseEnter += delegate { hover = true; Paint(); };
+            row.MouseEnter += delegate { hover = true; Paint(); AppEffects.Anticipate(target); };
             row.MouseLeave += delegate { hover = false; Paint(); };
             // touch: grow on the first touch, shrink a moment after the last finger lifts
             row.PreviewTouchDown += delegate { SetGrown(true); };
@@ -836,7 +855,7 @@ namespace OpenDock
             hold.Tick += delegate { hold.Stop(); held = true; OpenTiles(); };
             rest.Tick += delegate { rest.Stop(); if (green != null && green.IsMouseOver && Mouse.LeftButton != MouseButtonState.Pressed) OpenTiles(); };
             shrink.Tick += delegate { shrink.Stop(); SetGrown(false); };
-            resample.Tick += delegate { resample.Stop(); sampled = DateTime.MinValue; Follow(); };
+            resample.Tick += delegate { resample.Stop(); lastSampleAt = sampled = DateTime.MinValue; Follow(); };
             // keeps looking at the title bar under the lights (its colour changes: active / inactive, a tab, a theme)
             // the front window's title bar twice a second (it changes most: hover, tabs, focus); the rest every 3 s
             watch.Tick += delegate { if (tracking && !hauling && !ScreenMap.InMoveSize(target)) Tracking(false);   // (let go without a word)
@@ -875,7 +894,7 @@ namespace OpenDock
 
         // The lights where they belong: a Mac's order and size on the left, or where Windows' buttons were on the right.
         // (Only their place, order and size: how they look is up to the constructor and Paint.)
-        const double LeftSize = 14, LeftMargin = 12;
+        const double LeftSize = WindowLights.Diameter, LeftMargin = 12;
         bool Hidden { get { return head.Left && head.Bar > 0; } }   // Windows' title bar is under a cover
         void Use(Place p)
         {
@@ -1014,15 +1033,12 @@ namespace OpenDock
             int x = (int)Math.Round(fr.Right + ax), y = (int)Math.Round(fr.Top + ay), w = (int)Math.Round(aw), h = (int)Math.Round(ah);
             double k = hwnd != IntPtr.Zero ? VisualTreeHelper.GetDpi(this).DpiScaleX : App.Dpi;
             if (k <= 0) k = App.Dpi;
-            // Where the patch meets the window's top and right edges it stops a pixel short, and where it meets the
-            // corner it curves a little wider than Windows does: so the window's own outline and its own rounded
-            // corner always show, exactly, instead of a copy of them. Those few pixels are still the patch's (an
-            // almost clear layer under it), so the pointer never reaches the real buttons there and lights one up.
             bool atTop = ay <= 0, atRight = ax + aw >= 0, zoomedNow = zoomNow;
-            // flush with the window's edges -- the picture under the lights carries the window's own outline and
-            // corner (those pixels are never erased, see Process), so the patch's edge is the window's edge
-            int it = 0, ir = 0;
-            edgeTop = atTop; edgeRight = atRight;
+            // Leave only the actual frame outline exposed. Maximized windows
+            // have no outside border and need coverage all the way to the edge.
+            int it = !head.Left && !zoomedNow && atTop ? 1 : 0;
+            int ir = !head.Left && !zoomedNow && atRight ? 1 : 0;
+            edgeTop = head.Left && atTop; edgeRight = head.Left && atRight;
             bool corner = !zoomedNow && Environment.OSVersion.Version.Build >= 22000 && atTop && atRight;
             catcher.Width = w / k; catcher.Height = h / k;
             patch.Width = (w - ir) / k; patch.Height = (h - it) / k;
@@ -1162,7 +1178,14 @@ namespace OpenDock
             return new List<TopRules.Span> { new TopRules.Span { Right = 1, Color = d ? 0x202020 : 0xF3F3F3 } };
         }
 
-        static byte[] Shot(int x, int y, int w, int h) { var img = Icons.CaptureScreen(x, y, w, h); var px = new byte[w * 4 * h]; img.CopyPixels(px, w * 4, 0); return px; }
+        static byte[] Shot(int x, int y, int w, int h)
+        {
+            var img = Icons.CaptureScreen(x, y, w, h);
+            var px = new byte[w * 4 * h];
+            img.CopyPixels(px, w * 4, 0);
+            ColorProfiles.RestoreSample(px);
+            return px;
+        }
 
         // The left corner of a title bar the app draws itself: its picture without the app's icon and name. The name goes back
         // beside the lights; if it can't be taken out cleanly, the lights go to the right after all.
@@ -1216,15 +1239,45 @@ namespace OpenDock
             // dragged, resized or animated (it's tried again shortly). When something else is over that spot (a menu,
             // a tooltip, another window) or part of it is off the screen, the window is asked to draw itself instead.
             if (tracking || (DateTime.UtcNow - moved).TotalMilliseconds < 450) { sampled = DateTime.UtcNow.AddMilliseconds(-700); resample.Stop(); resample.Start(); return; }
-            if (Glass.Lifted || !Settings.LiveGlass || Covered(x, y, w, h) || !OnScreen(x, y, w, h)) { PrintSample(x, y, w, h); return; }
+            // Don't demand a full repaint from other apps for a 140px title-bar strip.
+            // In right-only mode we can sample the exposed region in place. Once
+            // covered, the clean edges supply the same color and the dots are
+            // removed by the ordinary title-bar cleaner.
+            if (!head.Left)
+            {
+                if (Covering && patch.Background != null && !judge.Again &&
+                    (DateTime.UtcNow - lastSampleAt).TotalSeconds < (active ? 2 : 10) && lastActive == active) return;
+                if (!OnScreen(x,y,w,h) || Covered(x,y,w,h)) return;
+                if(!leftChecked && WidenIfInk(x,y,h))return;
+                lastSampleAt=DateTime.UtcNow; lastActive=active;
+                // Read beside the controls even with live glass enabled. A splash
+                // screen or native hover tint must not become the new background.
+                const int strip=10;
+                if(OnScreen(x-strip,y,strip,h) && !Covered(x-strip,y,strip,h)){
+                    try {
+                        var rows=TitleBarPicture.EdgeRows(Shot(x-strip,y,strip,h),strip,h);
+                        if(rows!=null){
+                            if(lastSource=="edge" && lastBar==flat && lastEdge!=null && lastEdge.SequenceEqual(rows))return;
+                            bool first=lastBar==null;
+                            lastEdge=rows;
+                            flat=BitmapSource.Create(1,h,96,96,PixelFormats.Bgra32,null,rows,4);flat.Freeze();
+                            patch.Background=Fill(flat);lastBar=flat;lastSource="edge";
+                            int i=(h/2)*4;
+                            grayOff=rows[i]+rows[i+1]+rows[i+2]>384?Color.FromRgb(0xDD,0xDD,0xDF):Color.FromRgb(0x5A,0x5A,0x5E);
+                            judge.Forget();looks=0;
+                            if(first){resample.Stop();resample.Start();}
+                            return;
+                        }
+                    }catch { }
+                }
+                if(Covering && patch.Background!=null && (!Settings.LiveGlass || Glass.Lifted))return;
+            }
+            else if (Glass.Lifted || !Settings.LiveGlass || Covered(x, y, w, h) || !OnScreen(x, y, w, h)) { PrintSample(x, y, w, h); return; }
             lastSource = "screen";   // (shown in captures, the screen would show the patch itself)
             try
             {
-                if (!leftChecked && WidenIfInk(x, y, h)) return;
-                var img = Icons.CaptureScreen(x, y, w, h);
-                int W = img.PixelWidth, H = img.PixelHeight;
-                var px = new byte[W * 4 * H]; img.CopyPixels(px, W * 4, 0);
-                Process(px, W, H, true);
+                if (head.Left && !leftChecked && WidenIfInk(x, y, h)) return;
+                Process(Shot(x,y,w,h), w, h, true);
             }
             catch { }
         }
@@ -1232,6 +1285,9 @@ namespace OpenDock
         // Some apps' buttons answer the mouse over less than they cover (Opera, Paint). The lights are sized to what
         // answers; if that is less than three standard buttons (46 px each) and the part that would be missing still
         // shows ink -- the minimize button's dash -- the lights are widened to the standard width, once per lookup.
+        byte[] lastEdge;
+        DateTime lastSampleAt=DateTime.MinValue;
+        bool lastActive;
         bool leftChecked;
         bool WidenIfInk(int x, int y, int h)
         {
@@ -1420,6 +1476,7 @@ namespace OpenDock
         {
             const uint WM_SYSCOMMAND = 0x0112;
             uint cmd = which == 0 ? 0xF060u /* SC_CLOSE */ : which == 1 ? 0xF020u /* SC_MINIMIZE */ : Native.IsZoomed(target) ? 0xF120u /* SC_RESTORE */ : 0xF030u /* SC_MAXIMIZE */;
+            if(which==0){Native.RequestClose(target);return;}
             Native.PostMessage(target, WM_SYSCOMMAND, (IntPtr)cmd, IntPtr.Zero);
             if (which != 0) Native.SetForegroundWindow(target);
         }

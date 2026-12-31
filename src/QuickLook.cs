@@ -68,7 +68,7 @@ namespace OpenDock
                 Effect = new DropShadowEffect { BlurRadius = 34, ShadowDepth = 8, Direction = 270, Opacity = 0.35 } };
             frame.SetResourceReference(Border.BackgroundProperty, "WinBg");
             frame.SetResourceReference(Border.BorderBrushProperty, "MenuBorder");
-            Content = frame;
+            Content = frame; GlassRim.Panel(frame);
             MouseLeftButtonDown += (s, e) => { if (e.OriginalSource == frame || e.OriginalSource is TextBlock) try { DragMove(); } catch { } };
             Closed += delegate { if (player != null) player.Close(); if (open == this) open = null; };
             SourceInitialized += delegate { Native.MakeToolWindow(new WindowInteropHelper(this).Handle, true); };

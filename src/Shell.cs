@@ -461,7 +461,12 @@ namespace OpenDock
 
         public static bool FullscreenOn(Sys.Display screen)
         {
-            bool fullscreen = false;
+            bool unused;
+            return FullscreenOn(screen, out unused);
+        }
+        public static bool FullscreenOn(Sys.Display screen, out bool hasWindow)
+        {
+            bool fullscreen = false, found = false;
             // EnumWindows walks front to back. Only the front application on this monitor matters,
             // even when keyboard focus is on a different monitor.
             Native.EnumWindows((h, l) =>
@@ -472,10 +477,13 @@ namespace OpenDock
                 if (Native.MonitorFromWindow(h, 2) != screen.Monitor) return true;
                 Native.RECT r; var b = screen.Bounds;
                 if (!Native.GetWindowRect(h, out r)) return true;
+                if (r.Right <= b.Left || r.Left >= b.Right || r.Bottom <= b.Top || r.Top >= b.Bottom) return true;
+                found = true;
                 bool caption = (Native.GetWindowLong(h, Native.GWL_STYLE) & 0x00C00000) != 0;
                 fullscreen = !(caption && Native.IsZoomed(h)) && r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom;
                 return false;
             }, IntPtr.Zero);
+            hasWindow = found;
             return fullscreen;
         }
 
@@ -522,9 +530,37 @@ namespace OpenDock
 
     static class Launcher
     {
+        public static readonly string TaskPath = Path.Combine(Environment.SystemDirectory,"Taskmgr.exe");
+        public static bool IsTaskManager(string path)
+        {
+            return string.Equals(path,TaskPath,StringComparison.OrdinalIgnoreCase);
+        }
+        public static void TaskManager()
+        {
+            var existing = Process.GetProcessesByName("Taskmgr");
+            try
+            {
+                foreach(var p in existing)
+                {
+                    try
+                    {
+                        if (p.SessionId != Process.GetCurrentProcess().SessionId) continue;
+                        var h=p.MainWindowHandle;
+                        if (h==IntPtr.Zero || !Native.IsWindow(h)) continue;
+                        Native.Activate(h);
+                        if (Native.GetForegroundWindow()==h && !Native.IsIconic(h)) return;
+                        break;
+                    } catch (InvalidOperationException) {}
+                }
+                Process.Start(new ProcessStartInfo(TaskPath) { UseShellExecute=true });
+            }
+            catch(Exception ex) { Sheet.Tell(null,"Task Manager",ex.Message); }
+            finally { foreach(var p in existing) p.Dispose(); }
+        }
         // target is "app:<AppsFolder id>" or a file/folder path.
         public static void Open(string target, string args = null)
         {
+            if (IsTaskManager(target)) { TaskManager(); return; }
             try
             {
                 if (target.StartsWith("app:"))
@@ -629,9 +665,51 @@ namespace OpenDock
         public static readonly string Downloads = Native.KnownFolder(new Guid("374DE290-123F-4565-9164-39C4925E467B")) ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         public const string RecycleBin = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
-        public static bool TrashFull()
+        public static event Action TrashChanged;
+        internal static void RefreshTrash(){if(TrashChanged!=null)TrashChanged();}
+        public static void OpenBin()
         {
-            return Native.RecycleBinItems() > 0;
+            try { Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"shell:RecycleBinFolder") { UseShellExecute=true }); }
+            catch(Exception ex) { Sheet.Tell(null,"Recycle Bin",ex.Message); }
+        }
+        public static long TrashCount()
+        {
+            long count=Native.RecycleBinItems();
+            if(count>=0) return count;
+            try {
+                dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                return (long)shell.NameSpace(10).Items().Count;
+            } catch { return -1; }
+        }
+        static bool clearingBin;
+        public static void EmptyBin(Window owner,Action finished)
+        {
+            if(clearingBin) return;
+            clearingBin=true;
+            if(!Sheet.ConfirmDeletion(owner,null,true)){ clearingBin=false;return; }
+            var ui=Application.Current.Dispatcher;
+            var hwnd=owner==null ? IntPtr.Zero : new System.Windows.Interop.WindowInteropHelper(owner).Handle;
+            // A single shell operation, after the shared Finder confirmation.
+            var thread=new System.Threading.Thread(()=>{
+                bool empty=false; string error=null;
+                try {
+                    empty=TrashCount()==0;
+                    if(!empty) {
+                        var result=Native.SHEmptyRecycleBin(hwnd,null,3);
+                        if(result<0 && result!=unchecked((int)0x800704C7) && result!=unchecked((int)0x80004004) && TrashCount()!=0)
+                            error="Windows could not finish emptying the Recycle Bin. Open it to check the remaining items.";
+                    }
+                } catch(Exception ex) { error=ex.Message; }
+                ui.BeginInvoke(new Action(()=>{
+                    clearingBin=false;
+                    if(TrashChanged!=null) TrashChanged();
+                    if(finished!=null) finished();
+                    var parent=owner!=null && owner.IsVisible ? owner : null;
+                    if(error!=null || empty) Sheet.Tell(parent,"Recycle Bin",error ?? "The Recycle Bin is already empty.");
+                }));
+            });
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.Start();
         }
     }
 

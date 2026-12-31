@@ -49,6 +49,7 @@ namespace Atlas
         int Place(int kind) { return Order[0] == kind ? 0 : Order[1] == kind ? 1 : 2; }
         int KindAt(int slot) { return Math.Min(2, Math.Max(0, Order[slot])); }
 
+        public int Held { get { return held; } }
         public bool Hovered { get { return over || held >= 0; } }
 
         // Which button lies there. The areas touch, so the row has no dead spots.

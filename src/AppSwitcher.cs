@@ -251,7 +251,7 @@ namespace OpenDock
         {
             if (selected < 0 || selected >= apps.Count) return;
             var a = apps[selected];
-            foreach (var h in a.Windows) Native.PostMessage(h, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            foreach (var h in a.Windows) Native.RequestClose(h);
             row.Children.Remove(a.Cell);
             apps.RemoveAt(selected);
             if (apps.Count == 0) { Finish(false); return; }

@@ -42,8 +42,8 @@ namespace Atlas
     {
         readonly Lights model = new Lights();
         double size = Lights.Button;
-        bool ticking, pressed;
-        TimeSpan last;
+        bool pressed;
+
 
         public event Action<Light> Clicked;
 
@@ -52,8 +52,8 @@ namespace Atlas
             SnapsToDevicePixels = true;
             Focusable = false;
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);   // (inside a picture that asks for hard pixels, and while it grows)
-            Unloaded += delegate { Tick(false); };
-            IsVisibleChanged += delegate { if (IsVisible) Wake(); else Tick(false); };
+
+            IsVisibleChanged += delegate { if (IsVisible) Wake(); };
         }
 
         // Diameter of one button.
@@ -90,44 +90,56 @@ namespace Atlas
         double Unit { get { return size / Lights.Button; } }
         protected override Size MeasureOverride(Size available) { return new Size(Lights.Width * Unit, Lights.Button * Unit); }
 
-        // Animations run only while something moves; a still row costs nothing.
-        void Wake() { if (IsVisible) { InvalidateVisual(); Tick(true); } }
-        void Tick(bool on)
+        // Classic controls are drawn as vectors. No bitmap or animation timer is needed.
+        void Wake() { InvalidateVisual(); }
+        static SolidColorBrush Ink(byte r, byte g, byte b)
         {
-            if (on == ticking) return;
-            ticking = on; last = TimeSpan.Zero;
-            if (on) CompositionTarget.Rendering += Frame; else CompositionTarget.Rendering -= Frame;
+            var brush = new SolidColorBrush(Color.FromRgb(r,g,b)); brush.Freeze(); return brush;
         }
-        void Frame(object sender, EventArgs e)
-        {
-            var now = ((RenderingEventArgs)e).RenderingTime;
-            if (now == last) return;                              // WPF may ask twice for one frame
-            float dt = last == TimeSpan.Zero ? .016f : (float)(now - last).TotalSeconds;
-            last = now;
-            model.Calm = !SystemParameters.ClientAreaAnimation;   // "Animation effects" in the Windows settings
-            if (model.Update(dt)) InvalidateVisual(); else Tick(false);
-        }
-
+        static readonly Brush[] Fill = { Ink(255,95,87), Ink(255,189,46), Ink(40,200,64) };
+        static readonly Brush[] Mark = { Ink(132,25,22), Ink(146,88,0), Ink(0,100,18) };
+        static readonly Brush Pale = Ink(208,208,208), Dim = Ink(101,101,105);
+        static readonly Pen Rim = new Pen(new SolidColorBrush(Color.FromArgb(42,0,0,0)),0.7);
+        static readonly Geometry Grow = Geometry.Parse("M-3,-3 H1.5 L-3,1.5 Z M3,3 H-1.5 L3,-1.5 Z");
+        static readonly Geometry Shrink = Geometry.Parse("M-0.6,-0.6 H-4 L-0.6,-4 Z M0.6,0.6 H4 L0.6,4 Z");
         protected override void OnRender(DrawingContext dc)
         {
-            double u = Unit, dpi = VisualTreeHelper.GetDpi(this).DpiScaleX, scale = u * dpi * detail;
-            // Takes the pointer between the buttons too, so the row has no dead spots.
-            dc.DrawRectangle(Brushes.Transparent, null, new Rect(-4.5 * u, -3 * u, (Lights.Width + 9) * u, 20 * u));
-            // Start on a whole screen pixel, or the picture is drawn soft.
-            double dx = 0, dy = 0;
-            var source = PresentationSource.FromVisual(this);
-            if (source != null && source.RootVisual != null && source.RootVisual.IsAncestorOf(this))
+            double u = Unit, dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            dc.DrawRectangle(Brushes.Transparent,null,new Rect(-4.5*u,-3*u,(Lights.Width+9)*u,20*u));
+            double dx=0,dy=0;
+            var source=PresentationSource.FromVisual(this);
+            if(source!=null && source.RootVisual!=null && source.RootVisual.IsAncestorOf(this))
             {
-                var at = TransformToAncestor(source.RootVisual).Transform(new Point(0, 0));
-                dx = Math.Round(at.X * dpi) / dpi - at.X; dy = Math.Round(at.Y * dpi) / dpi - at.Y;
+                var p=TransformToAncestor(source.RootVisual).Transform(new Point(0,0));
+                dx=Math.Round(p.X*dpi)/dpi-p.X; dy=Math.Round(p.Y*dpi)/dpi-p.Y;
             }
-            int m = (int)Math.Ceiling(Lights.Margin * scale), w = (int)Math.Ceiling(Lights.Width * scale) + 2 * m, h = (int)Math.Ceiling(Lights.Button * scale) + 2 * m;
-            var image = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, model.Render(w, h, (float)scale, m, m), w * 4);
-            image.Freeze();
-            double px = dpi * detail;
-            dc.DrawImage(image, new Rect(dx - m / px, dy - m / px, w / px, h / px));
+            bool signs=model.Hovered || model.Signs;
+            for(int i=0;i<3;i++)
+            {
+                int key=model.Order[i];
+                bool enabled=!model.Disabled[key];
+                bool color=enabled && (model.Active || signs || model.Near[key]);
+                double x=dx+Math.Round((i*Lights.Pitch*u+size/2)*dpi)/dpi;
+                dc.PushTransform(new TranslateTransform(x,dy+size/2));
+                dc.PushTransform(new ScaleTransform(size/12,size/12));
+                dc.DrawEllipse(color ? Fill[key] : model.Dark ? Dim : Pale, Rim, new Point(),5.65,5.65);
+                if(pressed && model.Held==key)
+                    dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(45,0,0,0)),null,new Point(),6,6);
+                if(signs && enabled)
+                {
+                    var pen=new Pen(Mark[key],1.25) { StartLineCap=PenLineCap.Round, EndLineCap=PenLineCap.Round };
+                    if(key==0)
+                    {
+                        dc.DrawLine(pen,new Point(-2.3,-2.3),new Point(2.3,2.3));
+                        dc.DrawLine(pen,new Point(-2.3,2.3),new Point(2.3,-2.3));
+                    }
+                    else if(key==1) dc.DrawLine(pen,new Point(-3,0),new Point(3,0));
+                    else dc.DrawGeometry(Mark[key],null,model.FullScreen ? Shrink : Grow);
+                }
+                else if(key==0 && model.Edited) dc.DrawEllipse(Mark[0],null,new Point(),2,2);
+                dc.Pop(); dc.Pop();
+            }
         }
-        // The picture is wider than the buttons, for their halo: only the buttons and the gaps between them take the pointer.
         protected override HitTestResult HitTestCore(PointHitTestParameters p) { return At(p.HitPoint) == Light.None ? null : new PointHitTestResult(this, p.HitPoint); }
         protected override void OnDpiChanged(DpiScale before, DpiScale now) { base.OnDpiChanged(before, now); InvalidateVisual(); }
 

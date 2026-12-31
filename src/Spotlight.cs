@@ -106,7 +106,7 @@ namespace OpenDock
                 Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 40, ShadowDepth = 10, Direction = 270, Opacity = 0.4 },
                 RenderTransform = zoom, RenderTransformOrigin = new Point(0.5, 0.3)
             };
-            Content = panel;
+            Content = panel; GlassRim.Panel(panel);
             panel.SizeChanged += delegate { Bend(); };
             Deactivated += delegate { Close2(false); };
             SourceInitialized += delegate { Native.MakeToolWindow(new WindowInteropHelper(this).Handle, false); };

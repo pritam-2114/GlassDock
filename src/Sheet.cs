@@ -52,6 +52,26 @@ namespace OpenDock
             return Ask(owner, title, message, new[] { "Cancel", yes }) == 1;
         }
 
+        public static bool ConfirmDeletion(Window owner,string subject,bool empty=false)
+        {
+            var body=new StackPanel();
+            body.Children.Add(Label(empty?"Empty Trash?":"Delete permanently?",16,"Fg",FontWeights.SemiBold));
+            var message=Label(empty?"All items in Trash on all drives will be permanently deleted. This cannot be undone.":
+                "Permanently delete "+subject+"? This cannot be undone.",13,"FgDim",FontWeights.Normal);
+            message.Margin=new Thickness(0,7,0,0);
+            body.Children.Add(message);
+            var row=Buttons(body);
+            var dialog=new SheetWindow(owner,body);
+            var cancel=Capsule("Cancel",true);
+            var delete=Capsule(empty?"Empty Trash":"Delete",false);
+            delete.Background=new SolidColorBrush(Color.FromRgb(201,46,49));
+            delete.Foreground=Brushes.White;
+            cancel.Click+=delegate{dialog.Finish(false);};
+            delete.Click+=delegate{dialog.Finish(true);};
+            row.Children.Add(cancel);row.Children.Add(delete);
+            return dialog.ShowDialog()==true;
+        }
+
         // A text field (e.g. Rename). `accept` returns an error to show under the field, or null when it took
         // the text. `select` is how much of the text starts selected.
         public static bool Prompt(Window owner, string title, string text, string action, Func<string, string> accept, int select = -1)
@@ -189,7 +209,7 @@ namespace OpenDock
                 else { card.RenderTransform = grow; card.RenderTransformOrigin = new Point(0.5, 0.5); card.Opacity = 0; }
                 var clip = new Grid { ClipToBounds = true };
                 clip.Children.Add(card);
-                Content = clip;
+                Content = clip; GlassRim.Panel(card);
 
                 PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; Finish(false); } };
                 Loaded += delegate { Place(); Open(); };

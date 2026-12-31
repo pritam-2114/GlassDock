@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -185,6 +186,38 @@ namespace OpenDock
         // Someone else is capturing the screen (a screenshot, Remote Desktop, screen sharing): the glass windows show
         // in it, and their own backdrop pictures pause meanwhile -- they'd photograph themselves -- keeping the last one.
         public static bool Lifted { get; private set; }
+        internal static event Action ModeChanged;
+
+        // The compositor follows the actual window stack, including other GlassDock windows.
+        [StructLayout(LayoutKind.Sequential)]
+        struct Accent { public int state, flags, color, animation; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Attribute { public int id; public IntPtr data; public UIntPtr size; }
+        [DllImport("user32.dll")]
+        static extern bool SetWindowCompositionAttribute(IntPtr hwnd,ref Attribute value);
+        static bool Compositor(IntPtr hwnd,bool enabled)
+        {
+            int size=Marshal.SizeOf(typeof(Accent));
+            IntPtr data=Marshal.AllocHGlobal(size);
+            try{
+                Marshal.StructureToPtr(new Accent{state=enabled?3:0},data,false);
+                var value=new Attribute{id=19,data=data,size=(UIntPtr)size};
+                var source=HwndSource.FromHwnd(hwnd);
+                if(source==null || source.CompositionTarget==null || !SetWindowCompositionAttribute(hwnd,ref value))return false;
+                if(enabled)source.CompositionTarget.BackgroundColor=Colors.Transparent;
+                return true;
+            }catch(EntryPointNotFoundException){return false;}
+            finally{Marshal.FreeHGlobal(data);}
+        }
+
+        internal static Brush Translucent(Brush tint,byte minimum)
+        {
+            var solid=tint as SolidColorBrush;
+            var c=solid!=null?solid.Color:Theme.Dark?Color.FromRgb(30,31,36):Color.FromRgb(246,247,250);
+            if(c.A==0)c=Theme.Dark?Color.FromRgb(30,31,36):Color.FromRgb(246,247,250);
+            c.A=solid==null || solid.Color.A==0?minimum:Math.Max(minimum,c.A);
+            var b=new SolidColorBrush(c);b.Freeze();return b;
+        }
 
         public static bool Exclude(IntPtr hwnd)
         {
@@ -201,11 +234,22 @@ namespace OpenDock
             Lifted = on;
             excluded.RemoveWhere(h => !Native.IsWindow(h));
             foreach (var h in excluded) Native.SetWindowDisplayAffinity(h, on || !Settings.LiveGlass ? 0 : ExcludeFromCapture);
+            if(ModeChanged!=null)ModeChanged();
         }
 
         // The part of the (primary screen's) blurred wallpaper behind `area` (screen DIPs), under the tint.
         public static Brush WallpaperPane(Brush tint, Rect area)
         {
+            // Layered popups have irregular outlines. Let the desktop show
+            // through their own shape when self-capture would cause feedback.
+            if(Settings.LiveGlass)
+            {
+                // Dark panels let more of the desktop through. Keep the pale
+                // backing for dark text and honor a higher user tint.
+                var solid = tint as SolidColorBrush;
+                bool dark = solid != null ? solid.Color.R < 128 && solid.Color.G < 128 && solid.Color.B < 128 : Theme.Dark;
+                return Translucent(tint, dark ? (byte)158 : (byte)194);
+            }
             double sw = Math.Max(1, SystemParameters.PrimaryScreenWidth), sh = Math.Max(1, SystemParameters.PrimaryScreenHeight);
             var r = new RectangleGeometry(new Rect(0, 0, 1, 1));
             var g = new DrawingGroup();
@@ -263,8 +307,9 @@ namespace OpenDock
         // and backs off while idle. Never sample our own window if capture exclusion failed.
         public static void Attach(Window w, string tintKey)
         {
+            GlassRim.Attach(w);
             long sum = 0;
-            bool live = false, capturing = false;
+            bool live = false, capturing = false, composed=false;
             var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10) };
             var since = System.Diagnostics.Stopwatch.StartNew();
             // The capture, hash and blur run on a worker thread (one at a time), so the glass never costs the UI thread
@@ -297,11 +342,20 @@ namespace OpenDock
                 if (Native.GetWindowRect(new WindowInteropHelper(w).Handle, out rc)) w.Background = WallpaperPane((Brush)w.FindResource(tintKey), DisplayLayout.Dip(rc));
             };
             // Moves arrive faster than the screen refreshes; one redraw per ~frame is enough.
-            EventHandler moved = delegate { if (since.ElapsedMilliseconds < 12) return; if (live) update(); else { since.Restart(); frost(); } };
+            EventHandler moved = delegate { if (composed || since.ElapsedMilliseconds < 12) return; if (live) update(); else { since.Restart(); frost(); } };
             Action configure = delegate
             {
                 var hwnd = new WindowInteropHelper(w).Handle;
                 if (hwnd == IntPtr.Zero) return;
+                if(Settings.LiveGlass && !w.AllowsTransparency && Compositor(hwnd,true)){
+                    composed=true;live=false;t.Stop();
+                    excluded.Remove(hwnd);
+                    Native.SetWindowDisplayAffinity(hwnd,0);
+                    w.Background=Translucent((Brush)w.FindResource(tintKey),116);
+                    return;
+                }
+                if(composed)Compositor(hwnd,false);
+                composed=false;
                 live = Exclude(hwnd);
                 sum = 0;
                 if (live) { t.Start(); update(); }
@@ -312,10 +366,11 @@ namespace OpenDock
             w.LocationChanged += moved;
             w.SizeChanged += delegate { moved(w, EventArgs.Empty); };
             w.IsVisibleChanged += delegate { t.Interval = TimeSpan.FromMilliseconds(10); };
+            ModeChanged += configure;
             Theme.Changed += configure;
             Settings.Changed += configure;
             Wallpaper.Changed += configure;
-            w.Closed += delegate { t.Stop(); Theme.Changed -= configure; Settings.Changed -= configure; Wallpaper.Changed -= configure; };
+            w.Closed += delegate { t.Stop(); ModeChanged -= configure; Theme.Changed -= configure; Settings.Changed -= configure; Wallpaper.Changed -= configure; };
         }
 
         // Menus: frosted once as they open (they don't move while open), so they cost nothing afterwards.
@@ -341,6 +396,7 @@ namespace OpenDock
             var panel = root as Border ?? (VisualTreeHelper.GetChildrenCount(root) > 0 ? VisualTreeHelper.GetChild(root, 0) as Border : null);
             var src = PresentationSource.FromVisual(root) as HwndSource;
             if (panel == null || src == null || !panel.IsVisible) return;
+            GlassRim.Panel(panel);
             var p = panel.PointToScreen(new Point(0, 0));
             if (!Exclude(src.Handle)) { panel.Background = WallpaperPane((Brush)panel.FindResource("MenuGlass"), new Rect(p.X / App.Dpi, p.Y / App.Dpi, panel.ActualWidth, panel.ActualHeight)); return; }
             long sum = 0;
