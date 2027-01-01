@@ -243,7 +243,7 @@ namespace OpenDock
             add("Copy Path", () => Clipboard.SetText(path), !Virtual(path));
             add("Open in Terminal", () => OpenTerminal(path), !Virtual(path));
             if (VsCode() != null) add("Open in VS Code", () => OpenInCode(path), !Virtual(path));
-            add("Open in Explorer", () => System.Diagnostics.Process.Start("explorer.exe", "/e,\"" + path + "\""), !Virtual(path));
+            add("Open in Explorer", () => FinderDefault.OpenNative(path), !Virtual(path));
             cm.Items.Add(new Separator());
             var hidden = new MenuItem { Header = "Show Hidden Files", IsCheckable = true, IsChecked = Settings.ShowHiddenFiles, InputGestureText = "Ctrl+Shift+." };
             hidden.Click += delegate { ToggleHidden(); };

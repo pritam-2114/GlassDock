@@ -36,6 +36,11 @@ namespace OpenDock
 
         // Use the final hit area during the slide so the pointer can move up
         // from the screen edge before the icons finish moving.
+        internal static bool AtEdge(double x, double y, double width, double height)
+        {
+            return width > 0 && height > 0 && x >= 0 && x < width && y >= height - 3 && y <= height;
+        }
+
         internal static bool InReach(double x, double y, double width, double height,
                                      double left, double right, double depth)
         {

@@ -121,7 +121,7 @@ namespace OpenDock
         {
             try
             {
-                if (!Active) return;
+                if (!Active || Windows.NativeFrame(h)) return;
                 Native.RECT real, frame;
                 if (!ScreenMap.Frame(h, out real, out frame)) return;
                 last[h] = DateTime.UtcNow;

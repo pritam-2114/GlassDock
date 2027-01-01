@@ -9,10 +9,19 @@ This is my desktop branch of [OpenDock](https://github.com/leemadov/OpenDock/tre
 | Interaction | Implementation |
 | --- | --- |
 | Move along the dock | [DockMotion](src/DockMotion.cs) projects both edges of each icon onto a curve. Adjacent icons spread apart as they grow. |
+| Open a folder from another app | [Finder](src/FinderWorkspace.cs) brings the matching tab forward, even during a minimize. The window zooms in while the drive list loads in the background. |
 | Switch between apps | [WindowEffects](src/WindowEffects.cs) handles interrupted transitions. [Preview](src/Preview.cs) shows live windows and close actions. |
 | Use the system tray | [BackgroundApps](src/BackgroundApps.cs) and [TrayPopup](src/TrayPopup.cs) share menu positioning and dismissal logic across tray apps. |
 | Move files | [FileDrag](src/FileDrag.cs) starts a Windows file drag from the Downloads stack. [TrashSelection](src/TrashSelection.cs) handles selected items in Trash. |
 | Expand the player | [Island](src/Island.cs) and [GlassRim](src/GlassRim.cs) keep the artwork, controls and reflection inside the changing curve. |
+
+The Dock keeps its animation timing under load. It refreshes reflections less often and uses smaller thumbnails when memory or CPU is tight. Clicking an app again during a Genie animation reverses it. During ChatGPT and Codex sign-in, automatic window changes skip the effect to avoid replaying an old frame.
+
+### Opening folders from other apps
+
+With Finder enabled, the Dock, Win+E and **Open in Finder** go to Finder directly. Windows handles its normal folder command first. This lets apps that call `SHOpenFolderAndSelectItems` finish selecting a file. GlassDock then opens that folder in Finder and dismisses the new Explorer view once Finder is active. Explorer can appear briefly during the handoff.
+
+The switch removes GlassDock’s old default folder and drive overrides. Existing Explorer windows, special folders and multiple selections stay in Explorer. Use **Open in Explorer** inside Finder to request a native window.
 
 ## Build and try it
 
@@ -35,6 +44,10 @@ Run these checks after building, in an interactive desktop session. Temporary te
 
 ```powershell
 .\Run-DesktopTests.ps1
+.\BuildToggle.ps1
+.\bin\CheckToggle.exe
+.\BuildHover.ps1
+.\bin\CheckHover.exe 100 0 pressure
 & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:bin\DockMotionTests.exe src\DockMotion.cs DockMotionTests.cs
 .\bin\DockMotionTests.exe
 .\BuildIsland.ps1

@@ -310,13 +310,13 @@ namespace OpenDock
             GlassRim.Attach(w);
             long sum = 0;
             bool live = false, capturing = false, composed=false;
-            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10) };
+            var t = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(16) };
             var since = System.Diagnostics.Stopwatch.StartNew();
             // The capture, hash and blur run on a worker thread (one at a time), so the glass never costs the UI thread
             // more than setting the finished picture.
             Action update = delegate
             {
-                if (!live || capturing) return;
+                if (!live || capturing || WindowFx.Busy) return;
                 if (!w.IsVisible || w.WindowState == WindowState.Minimized) { t.Interval = TimeSpan.FromMilliseconds(200); return; }
                 since.Restart();
                 Native.RECT rc;
@@ -330,8 +330,8 @@ namespace OpenDock
                         var img = task.IsFaulted ? null : task.Result.Item1;
                         if (img == null) { t.Interval = TimeSpan.FromMilliseconds(Math.Min(200, t.Interval.TotalMilliseconds * 1.5)); return; }
                         sum = task.Result.Item2;
-                        if (!live) return;
-                        t.Interval = TimeSpan.FromMilliseconds(10);
+                        if (!live || !w.IsVisible || w.WindowState==WindowState.Minimized) return;
+                        t.Interval = TimeSpan.FromMilliseconds(Sys.Conserve ? 100 : 32);
                         w.Background = Pane(img, (Brush)w.FindResource(tintKey));
                     }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
             };
@@ -342,7 +342,7 @@ namespace OpenDock
                 if (Native.GetWindowRect(new WindowInteropHelper(w).Handle, out rc)) w.Background = WallpaperPane((Brush)w.FindResource(tintKey), DisplayLayout.Dip(rc));
             };
             // Moves arrive faster than the screen refreshes; one redraw per ~frame is enough.
-            EventHandler moved = delegate { if (composed || since.ElapsedMilliseconds < 12) return; if (live) update(); else { since.Restart(); frost(); } };
+            EventHandler moved = delegate { if (composed || since.ElapsedMilliseconds < (Sys.Conserve ? 80 : 16)) return; if (live) update(); else { since.Restart(); frost(); } };
             Action configure = delegate
             {
                 var hwnd = new WindowInteropHelper(w).Handle;
@@ -358,14 +358,18 @@ namespace OpenDock
                 composed=false;
                 live = Exclude(hwnd);
                 sum = 0;
-                if (live) { t.Start(); update(); }
+                if (live) { if (w.IsVisible) { t.Start(); update(); } }
                 else { t.Stop(); frost(); }
             };
             t.Tick += delegate { update(); };
             w.SourceInitialized += delegate { configure(); };
             w.LocationChanged += moved;
             w.SizeChanged += delegate { moved(w, EventArgs.Empty); };
-            w.IsVisibleChanged += delegate { t.Interval = TimeSpan.FromMilliseconds(10); };
+            w.IsVisibleChanged += delegate {
+                if (!live || !w.IsVisible) { t.Stop(); return; }
+                t.Interval = TimeSpan.FromMilliseconds(16);
+                t.Start();
+            };
             ModeChanged += configure;
             Theme.Changed += configure;
             Settings.Changed += configure;

@@ -27,22 +27,71 @@ namespace OpenDock
             var owner=host??this;
             return owner.tabs.Concat(owner.splitPane==null?new FinderWindow[0]:new[]{owner.splitPane}).Select(f=>f.path).Where(p=>p!=null&&p!=AppsLocation).Distinct().ToList();
         }
-        internal static void OpenTrash()
+        // Native.ShowWindow queues a request for foreign windows. Our own UI thread
+        // needs WM_SIZE to run before it leaves the live-restore scope.
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "ShowWindow")]
+        static extern bool ShowOwnedWindow(IntPtr h, int command);
+
+        internal void Present()
         {
-            foreach(var owner in App.Finders.ToArray()){
-                if(owner.host!=null || owner.workspaceClosing || !owner.IsVisible)continue;
-                var pane=owner.tabs.FirstOrDefault(p=>!p.paneClosed && p.path==TrashPath);
-                if(pane==null && owner.splitPane!=null && owner.splitPane.path==TrashPath)pane=owner.splitPane;
-                if(pane==null)continue;
-                if(pane!=owner.splitPane)owner.primaryPane=pane;
-                owner.activePane=pane;
-                pane.filter.Clear();
-                pane.Load();
-                Native.Activate(new System.Windows.Interop.WindowInteropHelper(owner).Handle);
-                return;
+            if (!IsVisible) Show();
+            var h = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            // A folder request must end in a visible window, even mid-minimize.
+            // Normal Dock clicks still use the reversible Genie.
+            WindowFx.FinishFor(h);
+            if (Native.IsIconic(h))
+            {
+                liveRestore = true;
+                try { ShowOwnedWindow(h, Native.SW_RESTORE); }
+                finally { liveRestore = false; }
+                if (Settings.MinimizeAnimation) AnimateEntry();
             }
-            App.NewFinder(TrashPath);
+            if (Native.GetForegroundWindow() != h)
+            {
+                Activate();
+                if (Native.GetForegroundWindow() != h) Native.Activate(h);
+            }
+            if (Native.GetForegroundWindow() != h && !Topmost)
+            {
+                Topmost = true;
+                Topmost = false;
+            }
         }
+
+        internal static bool SameFolder(string a, string b)
+        {
+            return !string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b) &&
+                string.Equals(a.TrimEnd('\\','/'), b.TrimEnd('\\','/'), StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool Reveal(string folder, string select = null)
+        {
+            foreach (var owner in App.Finders.OrderByDescending(f => f.IsActive).ToArray())
+            {
+                if (owner.host != null || owner.workspaceClosing || !owner.IsVisible) continue;
+                Func<FinderWindow,bool> matches = p => p != null && !p.paneClosed && SameFolder(p.path, folder);
+                var pane = matches(owner.activePane) ? owner.activePane :
+                    owner.tabs.FirstOrDefault(matches) ?? (matches(owner.splitPane) ? owner.splitPane : null);
+                if (pane == null) continue;
+                if (pane != owner.splitPane && pane != owner.primaryPane)
+                {
+                    owner.primaryPane = pane;
+                    owner.RefreshTabs();
+                }
+                owner.activePane = pane;
+                owner.Present();
+                pane.filter.Clear();
+                if (select != null || folder == TrashPath)
+                {
+                    pane.selectAfterLoad = select;
+                    pane.Load();
+                }
+                return true;
+            }
+            return false;
+        }
+
+        internal static void OpenTrash() { App.NewFinder(TrashPath); }
 
         void InitWorkspace()
         {

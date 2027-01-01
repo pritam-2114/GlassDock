@@ -42,6 +42,24 @@ namespace OpenDock
 
         public static void Start()
         {
+            Settings.Changed += Configure;
+            Configure();
+        }
+
+        static void Configure()
+        {
+            if (!Settings.TrafficLights) {
+                if (sweep != null) sweep.Stop();
+                Shutdown();
+                return;
+            }
+            if (sweep == null) InstallHooks();
+            sweep.Start();
+            Sweep();
+        }
+
+        static void InstallHooks()
+        {
             onMove = App.Guard((hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0) { LightsWindow w; if (shown.TryGetValue(h, out w)) w.Follow(); } });
             // a window that came up empty is tried again when it's brought forward (its corner may have been covered)
             onFore = App.Guard((hk, ev, h, obj, child, t, time) => { if (obj != 0 || child != 0) return; unsupported.Remove(h); foreach (var w in shown.Values.ToList()) w.Follow(); });
@@ -67,10 +85,7 @@ namespace OpenDock
             Native.SetWinEventHook(0x8004, 0x8004, IntPtr.Zero, onReorder, 0, 0, 2);   // EVENT_OBJECT_REORDER
             sweep = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
             sweep.Tick += delegate { Sweep(); };
-            App.WindowsChanged += delegate { Sweep(); };
-            Settings.Changed += Sweep;
-            sweep.Start();
-            Sweep();
+            App.WindowsChanged += delegate { if (Settings.TrafficLights) Sweep(); };
         }
 
         // Diagnostics: every light's picture of its title bar (what it shows under the lights), saved as lights-*.png beside

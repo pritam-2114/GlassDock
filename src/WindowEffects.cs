@@ -33,6 +33,10 @@ namespace OpenDock
             internal Action Released;
         }
         static Transfer active;
+        internal static void FinishFor(IntPtr target)
+        {
+            if (active != null && active.Target == target && active.Finish != null) active.Finish();
+        }
         internal static bool Reverse(IntPtr target)
         {
             if (active == null || active.Target != target) return false;

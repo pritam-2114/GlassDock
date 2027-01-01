@@ -99,7 +99,7 @@ namespace OpenDock
         string look=IconLook.Key;
         bool closed, pinsNeedRefresh, repairingPlacement;
         readonly DispatcherTimer trashTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
-        readonly DispatcherTimer hoverWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(48) };
+        readonly DispatcherTimer hoverWatch = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(32) };
         Point restPoint;
         readonly Canvas canvas = new Canvas(), layer = new Canvas();
         readonly Image wall = new Image { Stretch = Stretch.Fill };
@@ -175,7 +175,7 @@ namespace OpenDock
 
             MouseEventHandler enter = delegate { App.Dock = this; hovering = true; StartLoop(); };
             bg.MouseEnter += enter;
-            edge.MouseEnter += delegate { App.Dock = this; hovering = true; BringToFront(); StartLoop(); };
+            edge.MouseEnter += delegate { RevealEdge(); };
             // Pointer events resume animation immediately. A lightweight cursor check
             // also catches departures through the gap under the dock or into a popup.
             PreviewMouseMove += delegate {
@@ -185,7 +185,14 @@ namespace OpenDock
             MouseLeave += delegate { if (hovering) StartLoop(); };
             hoverWatch.Tick += delegate {
                 if (closed || !IsVisible) { hoverWatch.Stop(); return; }
-                if (CursorPos()!=restPoint || (!hovering && !preview.MouseInside)) StartLoop();
+                Point p = CursorPos();
+                // An overlaid or full-screen window can swallow MouseEnter.
+                // While hidden, unrelated pointer motion must not wake rendering.
+                if (Settings.AutoHide && hide >= .99 && !hovering) {
+                    if (DockMotion.AtEdge(p.X,p.Y,W,H)) RevealEdge();
+                    return;
+                }
+                if (p!=restPoint || (!hovering && !preview.MouseInside)) StartLoop();
             };
             bg.MouseRightButtonUp += (s, e) => { var cm = new ContextMenu(); DockOptions(cm); OpenMenu(cm, bg, true); e.Handled = true; };
             DragEnter += OnDragOver; DragOver += OnDragOver; Drop += OnDrop;
@@ -353,15 +360,17 @@ namespace OpenDock
         // at up to 60 frames a second without costing the UI thread (the Dock's own animation) anything but the
         // bend itself.
         // 10 ms, not 16: Windows timers tick every 15.6 ms, so 16 would wait two ticks (~32 fps); 10 fires every tick (~64)
-        const int GlassFrameMs = 10, GlassChangeMs = 150, GlassIdleMs = 500;
+        static int GlassFrameMs { get { return Sys.Conserve ? 80 : 16; } }
+        static int GlassChangeMs { get { return Sys.Conserve ? 300 : 150; } }
+        const int GlassIdleMs = 500;
         // Low power: 60 frames a second only for a moment after something happens on screen (a window moving,
         // opening, closing, coming forward -- App.ScreenChanged); otherwise a look twice a second, and nothing is
         // redrawn while the picture is the same.
         DateTime burstUntil = DateTime.MinValue;
         public void Wake()
         {
-            if (closed || !live) return;
-            burstUntil = DateTime.UtcNow.AddMilliseconds(1200);
+            if (closed || !live || hide > .99 || !IsVisible) return;
+            burstUntil = DateTime.UtcNow.AddMilliseconds(450);
             if (glassTimer.Interval.TotalMilliseconds > GlassFrameMs) glassTimer.Interval = TimeSpan.FromMilliseconds(GlassFrameMs);
         }
         bool capturing;
@@ -418,7 +427,9 @@ namespace OpenDock
         void RefreshGlass()
         {
             if (!IsVisible || hide > 0.99) { glassTimer.Stop(); return; }
-            if (capturing || bgR <= bgL) return;
+            if (capturing || bgR <= bgL || WindowFx.Busy) return;
+            if (Sys.Conserve && glassTimer.Interval.TotalMilliseconds < GlassFrameMs)
+                glassTimer.Interval = TimeSpan.FromMilliseconds(GlassFrameMs);
             double d = App.Dpi, x0 = Math.Max(0, Math.Floor(bgL - magSlot)), x1 = Math.Min(W, Math.Ceiling(bgR + magSlot)), y0 = Math.Max(0, Math.Floor(bgTop - 8));
             var area = Physical(new Rect(x0, y0, Math.Max(1, x1 - x0), Math.Max(1, H - y0)));
             int sx = (int)Math.Round((Left + area.Left) * d), sy = (int)Math.Round((Top + area.Top) * d), sw = (int)Math.Round(area.Width * d), sh = (int)Math.Round(area.Height * d);
@@ -434,7 +445,7 @@ namespace OpenDock
             }).ContinueWith(t =>
             {
                 capturing = false;
-                if (closed || !live || Glass.Lifted || t.IsFaulted) return;
+                if (closed || !live || !IsVisible || hide > .99 || Glass.Lifted || t.IsFaulted) return;
                 var shot = t.Result.Item1;
                 // Nothing changed: check a little less often (down to 25 times a second); a change brings back 60 a second.
                 if (shot == null) { glassTimer.Interval = TimeSpan.FromMilliseconds(DateTime.UtcNow < burstUntil ? GlassFrameMs : Math.Min(GlassIdleMs, glassTimer.Interval.TotalMilliseconds * 1.5)); return; }
@@ -826,6 +837,7 @@ namespace OpenDock
             double now = clock.Elapsed.TotalSeconds;
             foreach (var it in items.Where(i => i.Kind == "app" || i.Kind == "internal"))
             {
+                if (it.LastHidden!=IntPtr.Zero && !it.Wins.Any(w=>w.Hwnd==it.LastHidden)) it.LastHidden=IntPtr.Zero;
                 if (it.Wins.Count > 0) it.GoneAt = -1;
                 else if (it.GoneAt < 0) it.GoneAt = now;
                 if (!it.Pinned) it.PWant = it.Wins.Count > 0 || now - it.GoneAt < 0.6 ? 1 : 0;
@@ -935,7 +947,7 @@ namespace OpenDock
             if (target != null)
             {
                 double dwell=now-hoverSince;
-                if(!preparedHover && dwell>=.12)
+                if(!preparedHover && dwell>=.055)
                 {
                     preparedHover=true;
                     if(target.Kind=="app" && target.Wins.Count==1 && target.Wins[0].Hwnd==Native.GetForegroundWindow())
@@ -1004,6 +1016,13 @@ namespace OpenDock
 
         static void FocusWindows(DockItem it,List<WinInfo> windows)
         {
+            // A login handoff may replace a window between the last scan and the click.
+            windows=windows.Where(w=>{
+                if (!Native.IsWindow(w.Hwnd) || !Native.IsWindowVisible(w.Hwnd)) return false;
+                uint pid; Native.GetWindowThreadProcessId(w.Hwnd,out pid);
+                return w.InternalKind!=null || (pid==w.Pid && !Native.IsCloaked(w.Hwnd));
+            }).ToList();
+            if (windows.Count==0) { it.LastHidden=IntPtr.Zero; App.QueueRefresh(); return; }
             if(windows.Any(w=>WindowFx.Reverse(w.Hwnd)))return;
             // Remember the window the user just sent to this icon. An app
             // with two windows can put its sibling in front on minimize.
@@ -1332,6 +1351,15 @@ namespace OpenDock
 
         // ---------- animation loop (runs only while something moves) ----------
 
+        void RevealEdge()
+        {
+            if (closed || !IsVisible || menuOpen || drag!=null) return;
+            App.Dock = this;
+            hovering = true;
+            BringToFront();
+            StartLoop();
+        }
+
         void StartLoop()
         {
             if (closed || looping) return;
@@ -1363,7 +1391,7 @@ namespace OpenDock
 
         Point CursorPos()
         {
-            Native.POINT p; Native.GetCursorPos(out p);
+            Native.POINT p; if (!Native.GetCursorPos(out p)) return new Point(-1,-1);
             return Logical(new Point(p.X / App.Dpi - Left, p.Y / App.Dpi - Top));
         }
 
@@ -1377,9 +1405,11 @@ namespace OpenDock
             bool busy = false;
             // While icons are moving, an icon's glass is bent again only when it has moved a pixel or so (the eye can't
             // tell, and it's the costliest part of a frame); the frame after everything stops redoes them exactly.
-            lensTol = hovering || prevBusy ? 1.2 : 0.3;
+            lensTol = hovering || prevBusy ? (Sys.Conserve ? 2.5 : 1.2) : 0.3;
 
             double A = (magSlot / slot - 1) * mag;
+            if (!hovering && Settings.AutoHide && hide > .01 && DockMotion.AtEdge(m.X,m.Y,W,H))
+                RevealEdge();
             if (hovering && drag == null && !menuOpen && !dropActive)
             {
                 if (!DockMotion.InReach(m.X, m.Y, W, H, bgL, bgR, bgH + Gap + slot * A + DockMotion.Lift(slot*A) + 6))
@@ -1399,7 +1429,7 @@ namespace OpenDock
             bool waiting;
             bool conceal = DockMotion.Conceal(Settings.AutoHide, Settings.KeepOnDesktop, hasWindow, engaged, now - hoverLeftAt, out waiting);
             busy |= waiting;
-            busy |= Approach(ref hide, conceal ? 1 : 0, conceal ? 18 : 23);
+            busy |= Approach(ref hide, conceal ? 1 : 0, conceal ? 20 : 30);
             if(live && !glassTimer.IsEnabled && IsVisible && hide<=0.99)
             {
                 Wake(); glassTimer.Start();
@@ -1531,7 +1561,7 @@ namespace OpenDock
             {
                 CompositionTarget.Rendering -= Frame;
                 looping = false;
-                if (!menuOpen && (hovering || preview.MouseInside))
+                if (!menuOpen && (hovering || preview.MouseInside || (Settings.AutoHide && hide >= .99)))
                 {
                     restPoint=m;
                     hoverWatch.Start();

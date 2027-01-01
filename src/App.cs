@@ -625,7 +625,7 @@ namespace OpenDock
                 if (m == lockMsg) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(LockScreen.Lock)); }
                 if (m == macAccent) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => { try { MacSetup.Apply(MacSetup.Steps().Where(x => x.Key == "accent"), null); } catch (Exception ex) { Log(ex); } })); }
                 if (m == macRestore) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => { try { MacSetup.Restore(); } catch (Exception ex) { Log(ex); } })); }
-                if (m == 0x004A /* WM_COPYDATA */) { var folder = FinderDefault.Received(l); if (folder != null) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => FinderDefault.Open(folder))); return (IntPtr)1; } }
+                if (m == 0x004A /* WM_COPYDATA */) { var folder = FinderDefault.Received(l); if (folder != null) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => FinderDefault.Open(folder)), DispatcherPriority.Send); return (IntPtr)1; } }
                 if (m == lightsDump) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(TrafficLights.Dump), DispatcherPriority.Background); }   // (for diagnosing: each light's title-bar picture saved)
                 if (m == profile) { handled = true; Profiler.Run(uiThread); }   // (for diagnosing: what the UI thread spends its time on, into prof.txt)
                 if (m == hudDemo) { handled = true; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(Hud.Demo), DispatcherPriority.Background); }   // (for diagnosing: shows the pill and saves a picture of it)
@@ -659,18 +659,27 @@ namespace OpenDock
             Hook(0x0003, 0x0003, (hk, ev, h, obj, child, t, time) =>  // EVENT_SYSTEM_FOREGROUND
             {
                 uint pid; Native.GetWindowThreadProcessId(h, out pid);
-                if (pid != (uint)System.Diagnostics.Process.GetCurrentProcess().Id && Native.GetAncestor(h, 2) == h) LastForeground = h;
+                if (pid != ownPid && Native.GetAncestor(h, 2) == h) LastForeground = h;
                 if (ForegroundChanged != null) ForegroundChanged(h);
                 OthersChanged(h);
                 QueueRefresh();
             }, 0);  // include our own windows so the menu bar can show "Finder"
-            Native.WinEventProc onWindow = (hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0) { if(ev==0x8002)Taskbar.OnShow(h); QueueRefresh(); OthersChanged(h); } };
+            FinderDefault.RememberExisting();
+            Native.WinEventProc onWindow = (hk, ev, h, obj, child, t, time) => {
+                if (obj != 0 || child != 0) return;
+                if (ev == 0x8002) {
+                    Taskbar.OnShow(h);
+                    FinderDefault.OnShow(h);
+                }
+                else if (ev == 0x8001) FinderDefault.OnDestroy(h);
+                QueueRefresh();
+                OthersChanged(h);
+            };
             Hook(0x8001, 0x8003, onWindow);  // destroy / show / hide
             Hook(0x8017, 0x8018, onWindow);  // cloaked / uncloaked (Store apps)
             Hook(0x800C, 0x800C, onWindow);  // title change
-            // Location/size changes (e.g. a browser going full screen) arrive many times a second while anything
-            // moves, so they only restart the refresh countdown: one refresh after the moving stops.
-            Native.WinEventProc onMove = (hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0 && refresh != null) { refresh.Stop(); refresh.Start(); OthersChanged(h); } };
+            // Coalesce movement without postponing a pending show/hide or focus refresh.
+            Native.WinEventProc onMove = (hk, ev, h, obj, child, t, time) => { if (obj == 0 && child == 0 && refresh != null) { QueueRefresh(); OthersChanged(h); } };
             Hook(0x800B, 0x800B, onMove);
 
             refresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
@@ -696,7 +705,7 @@ namespace OpenDock
             Safe("Window corners", WindowCorners.Start);
             if(Settings.LiveGlass) Safe("Capture guard", CaptureGuard.Start);
             Safe("Finder as default", FinderDefault.Start);
-            if (pendingOpen != null) { var folder = pendingOpen; pendingOpen = null; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => FinderDefault.Open(folder)), DispatcherPriority.ApplicationIdle); }
+            if (pendingOpen != null) { var folder = pendingOpen; pendingOpen = null; Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => FinderDefault.Open(folder)), DispatcherPriority.Normal); }
             Safe("Recent windows", RecentArrange.Start);
             // This build is maintained locally, with opt-in manual updates.
             var warm = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -772,11 +781,15 @@ namespace OpenDock
 
         // Only other programs' windows count: GlassDock's own (the traffic lights keeping up with their windows,
         // the Dock magnifying) would otherwise keep waking the glass forever.
+        static int lastGlassWake = unchecked(Environment.TickCount - 16);
         static void OthersChanged(IntPtr h)
         {
-            if (ScreenChanged == null) return;
+            int now = Environment.TickCount;
+            if (ScreenChanged == null || unchecked(now - lastGlassWake) < 16) return;
             uint pid; Native.GetWindowThreadProcessId(h, out pid);
-            if (pid != ownPid) ScreenChanged();
+            if (pid == ownPid) return;
+            lastGlassWake = now;
+            ScreenChanged();
         }
 
         public static void QueueRefresh() { if (refresh != null && !refresh.IsEnabled) refresh.Start(); }
@@ -804,17 +817,16 @@ namespace OpenDock
         public static void NewFinder(string path = null)
         {
             SelectDockAtCursor();
-            var f = new FinderWindow(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-            f.Show();
-            f.Activate();
+            // An explicit New Window (no folder) still creates a separate workspace.
+            if (path != null && FinderWindow.Reveal(path)) return;
+            new FinderWindow(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)).Present();
         }
 
         public static void ShowInFinder(string path)
         {
             if (string.IsNullOrEmpty(path)) return;
-            var f = new FinderWindow(Directory.Exists(path) ? path : Path.GetDirectoryName(path), path);
-            f.Show();
-            f.Activate();
+            string folder = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+            if (!FinderWindow.Reveal(folder, path)) new FinderWindow(folder, path).Present();
         }
 
         static SettingsWindow settingsWindow;

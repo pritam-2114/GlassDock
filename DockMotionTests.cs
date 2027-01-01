@@ -5,6 +5,9 @@ class TestDock {
     static void Check(bool expected,string label){if (!expected)throw new Exception(label); Console.WriteLine("PASS " + label);passed++;}
     static void Main(){
         bool wait;
+        Check(DockMotion.AtEdge(0,146,1366,148) && DockMotion.AtEdge(1365,148,1366,148),"full edge and scaled pixels");
+        Check(!DockMotion.AtEdge(-1,147,1366,148) && !DockMotion.AtEdge(1366,147,1366,148) && !DockMotion.AtEdge(100,149,1366,148),"adjacent monitors cannot trigger reveal");
+        Check(!DockMotion.AtEdge(620,140,1366,148),"normal app hover stays hidden");
         Check(DockMotion.Conceal(true,false,false,false,1,out wait),"auto-hide on desktop");
         Check(DockMotion.Conceal(true,false,true,false,1,out wait),"auto-hide over app");
         Check(!DockMotion.Conceal(true,true,false,false,1,out wait),"desktop override");

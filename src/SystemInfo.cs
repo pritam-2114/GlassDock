@@ -100,6 +100,34 @@ namespace OpenDock
         struct MEMORYSTATUSEX { public uint dwLength, dwMemoryLoad; public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; }
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
 
+        [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+        static long previousIdle, previousTotal;
+        static int sampledAt = unchecked(Environment.TickCount - 1000), quietSamples;
+        internal static bool Conserve { get; private set; }
+
+        // Sample from the existing UI timer, never during drawing. Kernel time includes idle.
+        internal static void SampleLoad()
+        {
+            int now = Environment.TickCount;
+            if (unchecked(now - sampledAt) < 1000) return;
+            sampledAt = now;
+            long idle, kernel, user;
+            if (!GetSystemTimes(out idle,out kernel,out user)) return;
+            long total = kernel + user;
+            double cpu = previousTotal>0 && total>previousTotal ?
+                100.0*(1.0-(double)(idle-previousIdle)/(total-previousTotal)) : 0;
+            previousTotal=total; previousIdle=idle;
+            var memory = new MEMORYSTATUSEX {dwLength=(uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX))};
+            if (GlobalMemoryStatusEx(ref memory)) SetLoad(cpu,memory.dwMemoryLoad,memory.ullAvailPhys>>20);
+        }
+
+        internal static void SetLoad(double cpu, uint used, ulong freeMB)
+        {
+            if (cpu>=80 || used>=85 || freeMB<768) { Conserve=true; quietSamples=0; return; }
+            if (cpu>65 || used>79 || freeMB<1024) { quietSamples=0; return; }
+            if (Conserve && ++quietSamples>=3) { Conserve=false; quietSamples=0; }
+        }
+
         internal static string PhysicalMemoryPercent()
         {
             var m=new MEMORYSTATUSEX {dwLength=(uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX))};

@@ -217,7 +217,8 @@ namespace OpenDock
                         bool passive=rim.kind==Kind.Window && rim.owner!=null && !rim.owner.IsActive;
                         if(passive)idle=1350;
                         int active=rim.kind==Kind.Tile?650:rim.kind==Kind.Popup?310:rim.kind==Kind.Bar?285:rim.kind==Kind.Window?68:140;
-                        rim.next=finished+(result==null?idle:passive?600:old==null?Math.Min(idle,360):active);
+                        int interval=result==null?idle:passive?600:old==null?Math.Min(idle,360):active;
+                        rim.next=finished+(Sys.Conserve ? Math.Max(450,interval) : interval);
                     });
                 }
                 if(work.Count==0)return;

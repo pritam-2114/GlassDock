@@ -455,7 +455,7 @@ namespace OpenDock
 
     static class Windows
     {
-        static readonly Dictionary<IntPtr, string> aumidByHwnd = new Dictionary<IntPtr, string>();
+        static readonly Dictionary<IntPtr, KeyValuePair<uint,string>> aumidByHwnd = new Dictionary<IntPtr, KeyValuePair<uint,string>>();
         static readonly HashSet<string> shellClasses = new HashSet<string> { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow" };
         static readonly uint myPid = (uint)Process.GetCurrentProcess().Id;
 
@@ -506,8 +506,10 @@ namespace OpenDock
                 string exe;
                 if (!exeByPid.TryGetValue(pid, out exe)) exeByPid[pid] = exe = Native.ProcessPath(pid);
                 if (exe == null) return true;
-                string aumid;
-                if (!aumidByHwnd.TryGetValue(h, out aumid)) aumidByHwnd[h] = aumid = Native.WindowAumid(h) ?? Native.ProcessAumid(pid);
+                KeyValuePair<uint,string> cached;
+                if (!aumidByHwnd.TryGetValue(h, out cached) || cached.Key != pid)
+                    aumidByHwnd[h] = cached = new KeyValuePair<uint,string>(pid, Native.WindowAumid(h) ?? Native.ProcessAumid(pid));
+                string aumid = cached.Value;
                 seen.Add(h);
                 list.Add(new WinInfo { Hwnd = h, Pid = pid, Title = Native.WindowText(h), Exe = exe, Aumid = aumid });
                 return true;
@@ -519,6 +521,24 @@ namespace OpenDock
                         InternalKind = window is SettingsWindow ? "settings" : window is AboutWindow ? "about" : window is ShelfWindow ? "shelf" : "window" });
             foreach (var h in aumidByHwnd.Keys.Where(k => !seen.Contains(k)).ToList()) aumidByHwnd.Remove(h);
             return list;
+        }
+
+        // ChatGPT replaces its top-level surface during sign-in changes.
+        // Do not clip, capture, or replay an old frame across that handoff.
+        internal static bool NativeFrame(string exe)
+        {
+            string name = Path.GetFileName(exe);
+            return String.Equals(name, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(name, "Codex.exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool NativeFrame(IntPtr h)
+        {
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            if (pid == 0 || pid == myPid) return false;
+            foreach (var w in App.Wins)
+                if (w.Pid == pid && w.Exe != null) return NativeFrame(w.Exe);
+            return NativeFrame(Native.ProcessPath(pid));
         }
 
         public static string ExeOf(IntPtr h)
@@ -569,6 +589,8 @@ namespace OpenDock
                     if (args != null && app != null && app.Exe != null) Process.Start(app.Exe, args);
                     else Process.Start("explorer.exe", "shell:AppsFolder\\" + target.Substring(4));
                 }
+                else if (args == null && Settings.FinderDefault && Path.IsPathRooted(target) && Directory.Exists(target))
+                    App.NewFinder(target);
                 else if (args != null) Process.Start(new ProcessStartInfo(target, args) { UseShellExecute = true });
                 else Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
             }

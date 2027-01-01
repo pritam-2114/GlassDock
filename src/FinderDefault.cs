@@ -1,19 +1,16 @@
 using System;
 using System.Linq;
 using System.Reflection;
+using System.Threading.Tasks;
+using System.Windows.Threading;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace OpenDock
 {
-    // Finder as the PC's file manager (Settings > Desktop & Dock, off until you turn it on): opening a folder or a
-    // drive anywhere -- double-clicking one on the desktop, "Open folder" in an app, a shortcut -- and Win+E open
-    // GlassDock's Finder instead of File Explorer.
-    //
-    // It's your account's own setting (HKCU\Software\Classes, nothing machine-wide): a "GlassDock" verb on folders and
-    // drives, made their default. Windows' special places (This PC, Control Panel, the Recycle Bin) aren't folders and
-    // still open in Explorer, and Explorer itself is untouched -- "Show in Explorer" still works. Turning it off removes
-    // exactly what was added.
+    // Keep the explicit Open in Finder verb, but leave the system's default
+    // verb alone. SHOpenFolderAndSelectItems needs Explorer to acknowledge
+    // the request before Finder can take over (otherwise callers wait ~20s).
     static class FinderDefault
     {
         const string Verb = "GlassDock";
@@ -21,7 +18,9 @@ namespace OpenDock
 
         public static string Exe { get { return Assembly.GetExecutingAssembly().Location; } }
 
-        public static bool IsOn
+        public static bool IsOn { get { return Settings.FinderDefault; } }
+
+        static bool LegacyDefault
         {
             get
             {
@@ -48,7 +47,9 @@ namespace OpenDock
                     }
                     using (var cmd = Registry.CurrentUser.CreateSubKey(shell + @"\" + Verb + @"\command"))
                         cmd.SetValue("", "\"" + Exe + "\" --open \"%1\"");
-                    using (var k = Registry.CurrentUser.CreateSubKey(shell)) k.SetValue("", Verb);
+                    using (var k = Registry.CurrentUser.OpenSubKey(shell, true))
+                        if (k != null && Verb.Equals(k.GetValue("") as string, StringComparison.OrdinalIgnoreCase))
+                            k.DeleteValue("", false);
                 }
                 else
                 {
@@ -69,7 +70,7 @@ namespace OpenDock
         // At startup: the verb points at this GlassDock.exe (it may have moved), and Win+E is watched if it's on.
         public static void Start()
         {
-            if (IsOn && !Settings.FinderDefault) { Settings.FinderDefault = true; Settings.Save(); }   // the registry is what counts
+            if (LegacyDefault) { Set(true); return; }
             if (!Settings.FinderDefault) return;
             try
             {
@@ -79,6 +80,131 @@ namespace OpenDock
                     if (cmd == null || !want.Equals(cmd.GetValue("") as string, StringComparison.OrdinalIgnoreCase)) Set(true);
                     else Hook(true);
                 }
+            }
+            catch (Exception ex) { App.Log(ex); }
+        }
+
+        // Only consider a newly shown Explorer window, never
+        // existing windows, tab switches, special locations or multi-selections.
+        static readonly System.Collections.Generic.HashSet<IntPtr> existing = new System.Collections.Generic.HashSet<IntPtr>();
+
+        internal static void RememberExisting()
+        {
+            Native.EnumWindows((h, unused) => {
+                if (Native.ClassName(h) == "CabinetWClass") existing.Add(h);
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        internal static void OnDestroy(IntPtr h) { existing.Remove(h); }
+
+        internal static void OnShow(IntPtr h)
+        {
+            if (Native.GetAncestor(h, 2) != h || Native.ClassName(h) != "CabinetWClass" || !existing.Add(h)) return;
+            if (IsOn) ExplorerCreated(h);
+        }
+
+        static string nativeFolder;
+        static DateTime nativeUntil;
+        public static void OpenNative(string path, bool select = false)
+        {
+            nativeFolder = select ? System.IO.Path.GetDirectoryName(path) : path;
+            nativeUntil = DateTime.UtcNow.AddSeconds(5);
+            System.Diagnostics.Process.Start("explorer.exe", (select ? "/select," : "/e,") + "\"" + path + "\"");
+        }
+
+        sealed class FolderRequest
+        {
+            internal string Folder, Selection;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+
+        static bool SingleView(IntPtr handle)
+        {
+            var tab = FindWindowEx(handle, IntPtr.Zero, "ShellTabWindowClass", null);
+            return tab == IntPtr.Zero || FindWindowEx(handle, tab, "ShellTabWindowClass", null) == IntPtr.Zero;
+        }
+
+        static FolderRequest ReadExplorer(IntPtr handle)
+        {
+            // Shell automation may block while the view is initializing. Keep all
+            // of its COM objects on the worker, never on the Dock's dispatcher.
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            dynamic windows = shell.Windows();
+            int count = windows.Count;
+            for (int i = count - 1; i >= 0; --i)
+            {
+                dynamic window = windows.Item(i);
+                if (window == null || (long)window.HWND != handle.ToInt64()) continue;
+                if (window.Busy || !SingleView(handle)) return null;
+                dynamic view = window.Document;
+                dynamic folder = view.Folder.Self;
+                if (!folder.IsFileSystem) return new FolderRequest();
+                string path = folder.Path;
+                if (string.IsNullOrEmpty(path) || !System.IO.Path.IsPathRooted(path) || !Directory(path))
+                    return new FolderRequest();
+                dynamic items = view.SelectedItems();
+                if (items.Count > 1) return new FolderRequest();
+                return new FolderRequest { Folder = path, Selection = items.Count == 1 ? (string)items.Item(0).Path : null };
+            }
+            return null;
+        }
+
+        static async void ExplorerCreated(IntPtr handle)
+        {
+            var ui = Dispatcher.CurrentDispatcher;
+            var caller = Native.GetForegroundWindow();
+            uint pid;
+            Native.GetWindowThreadProcessId(handle, out pid);
+            if (pid == 0 || (caller != handle && Native.ClassName(caller) == "CabinetWClass")) return;
+            var since = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                // New shells can register before their selection has been applied.
+                await Task.Delay(25).ConfigureAwait(false);
+                if (!string.Equals(System.IO.Path.GetFileName(Native.ProcessPath(pid)), "explorer.exe", StringComparison.OrdinalIgnoreCase)) return;
+                FolderRequest request = null;
+                for (int attempt = 0; attempt < 24 && since.ElapsedMilliseconds < 3000; ++attempt)
+                {
+                    if (!Native.IsWindow(handle)) return;
+                    try { request = ReadExplorer(handle); } catch (COMException) { }
+                    if (request != null && request.Folder != null && Native.IsWindowVisible(handle))
+                    {
+                        if (request.Selection != null || attempt > 0) break;
+                    }
+                    if (request != null && request.Folder == null && attempt > 2) return;
+                    await Task.Delay(48).ConfigureAwait(false);
+                }
+                if (request == null || request.Folder == null || since.ElapsedMilliseconds > 3500) return;
+                bool shown = false;
+                await ui.InvokeAsync(() => {
+                    if (!Settings.FinderDefault || !existing.Contains(handle) || !Native.IsWindowVisible(handle) || Native.IsIconic(handle)) return;
+                    if (DateTime.UtcNow < nativeUntil && FinderWindow.SameFolder(nativeFolder, request.Folder)) return;
+                    var front = Native.GetForegroundWindow();
+                    if (front != handle && front != caller && front != IntPtr.Zero) return;
+                    uint current;
+                    Native.GetWindowThreadProcessId(handle, out current);
+                    if (current != pid || Native.ClassName(handle) != "CabinetWClass") return;
+                    if (!FinderWindow.Reveal(request.Folder, request.Selection))
+                        new FinderWindow(request.Folder, request.Selection).Present();
+                    shown = true;
+                });
+                if (!shown) return;
+                // Recheck navigation and selection before dismissing the new view.
+                // Never close a pre-existing shell window or a changed destination.
+                if (!Native.IsWindow(handle)) return;
+                var latest = ReadExplorer(handle);
+                if (latest == null || !FinderWindow.SameFolder(latest.Folder, request.Folder) ||
+                    !string.Equals(latest.Selection, request.Selection, StringComparison.OrdinalIgnoreCase)) return;
+                await ui.InvokeAsync(() => {
+                    uint current;
+                    Native.GetWindowThreadProcessId(handle, out current);
+                    if (IsOn && current == pid && existing.Contains(handle) && SingleView(handle) &&
+                        App.Finders.Any(f => f.IsActive && f.OpenPaths().Any(p => FinderWindow.SameFolder(p, request.Folder))))
+                        Native.PostMessage(handle, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                });
             }
             catch (Exception ex) { App.Log(ex); }
         }
@@ -144,12 +270,19 @@ namespace OpenDock
             if (host == IntPtr.Zero || !Send(host, path)) Explorer(path);
         }
 
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
+
         static bool Send(IntPtr host, string path)
         {
             var bytes = System.Text.Encoding.Unicode.GetBytes(path + "\0");
             var mem = Marshal.AllocHGlobal(bytes.Length);
             try
             {
+                // Pass the shell launcher's foreground permission to this installation only.
+                uint pid;
+                Native.GetWindowThreadProcessId(host, out pid);
+                if (pid != 0 && string.Equals(Native.ProcessPath(pid), Exe, StringComparison.OrdinalIgnoreCase))
+                    AllowSetForegroundWindow(pid);
                 Marshal.Copy(bytes, 0, mem, bytes.Length);
                 var cds = new COPYDATASTRUCT { dwData = (IntPtr)OpenTag, cbData = bytes.Length, lpData = mem };
                 IntPtr reply;

@@ -27,6 +27,20 @@ namespace OpenDock {
             var app=new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
             Settings.MacTop=false; Settings.LiveGlass=false; Settings.Appearance=2;
             Theme.Init(app);
+            Sys.SetLoad(96,50,4096);
+            Check(Sys.Conserve,"heavy CPU reduces decorative work");
+            Sys.SetLoad(10,40,4096); Sys.SetLoad(10,40,4096); Sys.SetLoad(74,40,4096);
+            Check(Sys.Conserve,"short CPU dips cannot flicker between modes");
+            for(int i=0;i<3;i++) Sys.SetLoad(10,40,4096);
+            Check(!Sys.Conserve,"normal responsiveness returns after recovery");
+            Sys.SetLoad(18,90,710);
+            Check(Sys.Conserve,"low available RAM limits thumbnail memory");
+            for(int i=0;i<3;i++) Sys.SetLoad(10,40,4096);
+            Check(Windows.NativeFrame(@"C:\Apps\ChatGPT.exe") && Windows.NativeFrame(@"D:\Tools\CODEX.EXE"),"native frame across ChatGPT sign-in windows");
+            Check(!Windows.NativeFrame(@"C:\Apps\OtherChatGPT.exe") && !Windows.NativeFrame((string)null),"unrelated applications retain window effects");
+            Settings.TrafficLights=false;
+            TrafficLights.Start();
+            Check(typeof(TrafficLights).GetField("sweep", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).GetValue(null)==null,"disabled controls install no polling timer");
             Check(GlassRim.Smooth(120,124)==120,"small color noise does not trigger a flash");
             Check(GlassRim.Smooth(0,255)<=42 && GlassRim.Smooth(255,0)>=213,"both directions limit abrupt reflection changes");
             byte eased=0;
@@ -146,7 +160,8 @@ namespace OpenDock {
                 var appRow=(Button)menu.Rows.Children[i];
                 var peer=new System.Windows.Automation.Peers.ButtonAutomationPeer(appRow);
                 ((System.Windows.Automation.Provider.IInvokeProvider)peer).Invoke();
-                Pump(100);
+                for(int tick=0;tick<20 && left<i+2;tick++) Pump(25);
+                Pump(60);
                 Check(menu.IsVisible && left==i+2 && right==1,"app action runs once and panel remains open "+(i+1));
             }
             Outside.DismissOutside(new Native.POINT {X=1,Y=1});

@@ -57,7 +57,7 @@ namespace OpenDock
             Activated += delegate { Paint(true); };
             Deactivated += delegate { Paint(false); };
             // OpenDock's own switch only: many PCs have Windows' animation effects off, which would leave it never playing
-            SourceInitialized += delegate { if (Settings.OpenAnimation && WindowState != WindowState.Minimized) zooming = Cloak(true); };
+            SourceInitialized += delegate { if (!(this is FinderWindow) && Settings.OpenAnimation && WindowState != WindowState.Minimized) zooming = Cloak(true); };
             ContentRendered += delegate { if (zooming) ZoomOpen(); };
             SourceInitialized += delegate
             {
@@ -110,6 +110,7 @@ namespace OpenDock
         }
 
         bool zooming, minimized;
+        protected bool liveRestore;
         BitmapSource closingShot; Rect closingFrame;
 
         // Closing: a picture taken as it closes sinks back and fades where the window was.
@@ -148,7 +149,7 @@ namespace OpenDock
                 else if (minimized)
                 {
                     minimized = false;
-                    if (Settings.MinimizeAnimation && !WindowFx.Busy && Cloak(true)) Dispatcher.BeginInvoke(new Action(PlayRestore), DispatcherPriority.Loaded);
+                    if (!liveRestore && Settings.MinimizeAnimation && !WindowFx.Busy && Cloak(true)) Dispatcher.BeginInvoke(new Action(PlayRestore), DispatcherPriority.Loaded);
                 }
             }
             return IntPtr.Zero;
@@ -554,6 +555,7 @@ namespace OpenDock
             // The top rows overlap the draggable caption on compact layouts.
             WindowChrome.SetIsHitTestVisibleInChrome(side,true);
             side.ItemsSource = Sidebar();
+            RequestDrives();
             side.PreviewMouseLeftButtonDown+=(sender,e)=>{
                 var row=SideUnder(e.OriginalSource);
                 if(row!=null && row.Path==RecentsLocation && path==RecentsLocation){filter.Clear();Load();}
@@ -562,7 +564,7 @@ namespace OpenDock
             {
                 var s = side.SelectedItem as SideEntry;
                 if (s == null || s.IsHeader) return;
-                if (s.Path != path) Go(s.Path);
+                if (!SameFolder(s.Path, path)) Go(s.Path);
             };
             Grid.SetRow(side, 1);
             sideGrid.Children.Add(side);
@@ -738,7 +740,11 @@ namespace OpenDock
             };
             reloadSoon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
             reloadSoon.Tick += delegate { reloadSoon.Stop(); Load(); };
-            Loaded += delegate { App.Finders.Add(this); App.QueueRefresh(); };
+            SourceInitialized += delegate { App.Finders.Add(this); };
+            Loaded += delegate {
+                App.QueueRefresh();
+                if (Settings.OpenAnimation && WindowState != WindowState.Minimized) AnimateEntry();
+            };
             Closed += delegate { App.Finders.Remove(this); DisposePane(); App.QueueRefresh(); };
             appsChanged=delegate { if (path == AppsLocation) Load(); }; Apps.Changed += appsChanged;
             foldersChanged=delegate { if(paneClosed) return; side.ItemsSource = Sidebar(); Load(); }; FolderLook.Changed += foldersChanged; Theme.Changed += foldersChanged;
@@ -901,6 +907,21 @@ namespace OpenDock
             return b;
         }
 
+        // Animate the live workspace. Waiting for ContentRendered and a bitmap
+        // used to keep the whole window invisible and unclickable during launch.
+        void AnimateEntry()
+        {
+            var body = ChromeBody;
+            var scale = new ScaleTransform();
+            body.RenderTransformOrigin = new Point(.5, .5);
+            body.RenderTransform = scale;
+            var zoom = new DoubleAnimation(.93, 1, TimeSpan.FromMilliseconds(165)) {
+                EasingFunction = new QuarticEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+            body.BeginAnimation(OpacityProperty, new DoubleAnimation(.52, 1, TimeSpan.FromMilliseconds(90)) { FillBehavior = FillBehavior.Stop });
+        }
+
         static List<SideEntry> Sidebar()
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -921,12 +942,48 @@ namespace OpenDock
             // OneDrive (macOS's iCloud Drive), when it's set up
             string oneDrive = Environment.GetEnvironmentVariable("OneDrive");
             if (!string.IsNullOrEmpty(oneDrive) && Directory.Exists(oneDrive)) list.Add(new SideEntry { Name = "OneDrive", Glyph = "\uE753", Path = oneDrive });
-            foreach (var d in DriveInfo.GetDrives().Where(d => d.IsReady))
-                list.Add(new SideEntry { Name = DriveName(d), Glyph = d.DriveType == DriveType.Removable ? "" : "", Path = d.RootDirectory.FullName });
+            list.AddRange(drives);
             list.Add(new SideEntry { Name = "Trash", Glyph = "", Path = TrashLocation });
             list.Add(new SideEntry { Name = "Tags", IsHeader = true });
             for (int i = 0; i < FolderLook.Names.Length; i++)
                 list.Add(new SideEntry { Name = FolderLook.Names[i], Dot = Theme.B(FolderLook.Hex[i]), Path = TagPrefix + i });
+            return list;
+        }
+
+        static List<SideEntry> drives = new List<SideEntry>();
+        static Task<List<SideEntry>> driveScan;
+        static DateTime nextScan;
+
+        // Do not wake secondary drives or wait for network volumes on the UI thread.
+        async void RequestDrives()
+        {
+            if (DateTime.UtcNow < nextScan) return;
+            if (driveScan == null || driveScan.IsCompleted) driveScan = Task.Run(() => ReadDrives());
+            try
+            {
+                drives = await driveScan;
+                nextScan = DateTime.UtcNow.AddSeconds(10);
+                if (paneClosed) return;
+                var rows = Sidebar();
+                side.ItemsSource = rows;
+                side.SelectedItem = rows.FirstOrDefault(r => SameFolder(r.Path, path));
+            }
+            catch (Exception ex) { App.Log(ex); }
+        }
+
+        static List<SideEntry> ReadDrives()
+        {
+            var list = new List<SideEntry>();
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (d.IsReady)
+                        list.Add(new SideEntry { Name = DriveName(d), Glyph = d.DriveType == DriveType.Removable ? "" : "", Path = d.RootDirectory.FullName });
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             return list;
         }
 
@@ -1550,7 +1607,7 @@ namespace OpenDock
                 {
                     add("Get Info", () => SHObjectProperties(new WindowInteropHelper(host??this).Handle, 2, en.Path, null), true);
                     if (en.IsDir && en.Open == null) FolderIconItems(cm, en.Path);
-                    add("Show in Explorer", () => Process.Start("explorer.exe", "/select,\"" + en.Path + "\""), true);
+                    add("Show in Explorer", () => FinderDefault.OpenNative(en.Path, true), true);
                     add("Share…", () => ShareSheet.Share(new WindowInteropHelper(host ?? this).Handle, Selected()), en.Open == null);
                     add("Copy", CopySelection, en.Open == null);
                     if (en.Open == null) add("Rename…", RenameSelection, files.SelectedItems.Count == 1);
@@ -1575,7 +1632,7 @@ namespace OpenDock
                 add("Copy Path", () => Clipboard.SetText(path), true);
                 add("Open in Terminal", () => OpenTerminal(path), true);
                 if (VsCode() != null) add("Open in VS Code", () => OpenInCode(path), true);
-                add("Open in Explorer", () => Process.Start("explorer.exe", "/e,\"" + path + "\""), true);
+                add("Open in Explorer", () => FinderDefault.OpenNative(path), true);
                 add("Get Info", () => SHObjectProperties(new WindowInteropHelper(host??this).Handle, 2, path, null), true);
             }
             if (cm.Items.Count > 0) cm.IsOpen = true;

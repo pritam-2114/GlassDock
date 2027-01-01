@@ -22,7 +22,7 @@ namespace OpenDock
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
         [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
 
-        class Shot { public uint Pid; public BitmapSource Image; public Native.RECT Window, Frame; public DateTime At; }
+        class Shot { public bool DockOnly; public uint Pid; public BitmapSource Image; public Native.RECT Window, Frame; public DateTime At; }
 
         static readonly Dictionary<IntPtr, Shot> shots = new Dictionary<IntPtr, Shot>();
         static readonly HashSet<IntPtr> ours = new HashSet<IntPtr>();   // windows OpenDock is minimizing/restoring itself
@@ -36,11 +36,11 @@ namespace OpenDock
 
         internal static void Anticipate(IntPtr h)
         {
-            if (hover != null && !WindowFx.Busy) Capture(h, true);
+            if (hover != null && Minimizing && !WindowFx.Busy) QueueCapture(h, true, true);
         }
         internal static void ClosingFromDock(IntPtr h)
         {
-            if (!Closing || hover==null || Owner(h)==myPid) return;
+            if (!Closing || hover==null || Owner(h)==myPid || Windows.NativeFrame(h)) return;
             requestedClose=h; requestedAt=DateTime.UtcNow;
         }
         static int minimizing;     // several windows minimizing at once (Show Desktop) get no effect
@@ -61,26 +61,37 @@ namespace OpenDock
             hover = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
             hover.Tick += delegate { Watch(); };
             hover.Start();
-            App.ForegroundChanged += h =>
-            {
-                // A picture a moment after you switch to a window covers Win+Down and other keyboard minimizes.
-                var w = Native.GetAncestor(h, 2);
-                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(235) };
-                t.Tick += delegate { t.Stop(); if (Native.GetAncestor(Native.GetForegroundWindow(), 2) == w) Capture(w, false); };
-                t.Start();
+            // One pending capture, even when a sign-in flow moves focus rapidly.
+            var settled = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(235) };
+            IntPtr pending=IntPtr.Zero;
+            settled.Tick += delegate {
+                settled.Stop();
+                if (pending==Native.GetAncestor(Native.GetForegroundWindow(),2)) Capture(pending,false);
+            };
+            App.ForegroundChanged += h => {
+                settled.Stop();
+                pending=Native.GetAncestor(h,2);
+                if (On && pending!=IntPtr.Zero && !Windows.NativeFrame(pending)) settled.Start();
             };
         }
 
-        static bool AppWindow(IntPtr h)
+        static bool AppWindow(IntPtr h, bool dock = false)
         {
             if (h == IntPtr.Zero || !Native.IsWindow(h) || Native.IsIconic(h)) return false;
             uint pid; Native.GetWindowThreadProcessId(h, out pid);
-            return pid != myPid && App.Wins.Any(w => w.Hwnd == h);
+            if (pid == myPid) return false;
+            foreach (var w in App.Wins)
+                if (w.Hwnd == h && w.Pid == pid)
+                    return (dock || !Windows.NativeFrame(w.Exe)) && Native.IsWindowVisible(h) && !Native.IsCloaked(h);
+            return false;
         }
 
         // The pointer near the title-bar buttons of the window you're in: refresh its picture.
         static void Watch()
         {
+            Sys.SampleLoad();
+            // Keep a small working set for the Genie even while the CPU is busy.
+            if (Sys.Conserve && shots.Count > 3) Trim();
             if (!On) return;
             var h = Native.GetAncestor(Native.GetForegroundWindow(), 2);
             if (!AppWindow(h)) return;
@@ -93,7 +104,14 @@ namespace OpenDock
 
         static void Capture(IntPtr h, bool hurry)
         {
-            if (!On || WindowFx.Busy || !AppWindow(h) || capturing.Count>=2 || capturing.Contains(h)) return;
+            QueueCapture(h, hurry, false);
+        }
+
+        static void QueueCapture(IntPtr h, bool hurry, bool dock)
+        {
+            bool light = Sys.Conserve;
+            if (!On || WindowFx.Busy || !AppWindow(h, dock) || capturing.Count >= (light ? 1 : 2) || capturing.Contains(h)) return;
+            bool dockOnly = dock && Windows.NativeFrame(h);
             Shot old;
             uint pid=Owner(h);
             // Check the cache before enumerating monitors and top-level windows.
@@ -102,11 +120,12 @@ namespace OpenDock
             if (Windows.FullscreenOn(Sys.Screens().FirstOrDefault(s=>s.Monitor==Native.MonitorFromWindow(h,2)) ?? DisplayLayout.Selected)) return;
             int topW, topH; var top=TrafficLights.TopPicture(h,out topW,out topH);
             capturing.Add(h);
-            Task.Run(()=>Take(h,top,topW,topH)).ContinueWith(t=>
+            Task.Run(()=>Take(h,top,topW,topH,light ? 800 : 1400)).ContinueWith(t=>
             {
                 capturing.Remove(h);
                 if (t.Exception!=null || t.Result==null || Owner(h)!=pid || !Native.IsWindowVisible(h) || Native.IsIconic(h)) return;
                 t.Result.Pid=pid;
+                t.Result.DockOnly=dockOnly;
                 shots[h]=t.Result;
                 Trim();
             }, TaskScheduler.FromCurrentSynchronizationContext());
@@ -116,12 +135,12 @@ namespace OpenDock
         static void Trim()
         {
             foreach (var gone in shots.Keys.Where(k => !Native.IsWindow(k)).ToList()) shots.Remove(gone);
-            while (shots.Count > 10)
+            while (shots.Count > (Sys.Conserve ? 3 : 10) || shots.Values.Sum(s => (long)s.Image.PixelWidth*s.Image.PixelHeight*4) > (Sys.Conserve ? 12L : 32L)*1024*1024)
                 shots.Remove(shots.OrderBy(x => Native.IsIconic(x.Key) ? 1 : 0).ThenBy(x => x.Value.At).First().Key);
         }
 
         // The window's picture as DWM draws it (works for browsers and other GPU-drawn apps), cut to the visible frame.
-        static Shot Take(IntPtr h, byte[] top, int topW, int topH)
+        static Shot Take(IntPtr h, byte[] top, int topW, int topH, int limit)
         {
             try
             {
@@ -129,7 +148,7 @@ namespace OpenDock
                 Native.RECT wr, fr;
                 if (!Native.GetWindowRect(h, out wr) || Native.DwmGetWindowAttribute(h, 9, out fr, 16) != 0) return null;
                 int w = wr.Right - wr.Left, ht = wr.Bottom - wr.Top;
-                if (w < 40 || ht < 40 || w > 8000 || ht > 8000) return null;
+                if (w < 40 || ht < 40 || w > 8000 || ht > 8000 || (long)w*ht > 8L*1024*1024) return null;
                 IntPtr screen = Native.GetDC(IntPtr.Zero), dc = Native.CreateCompatibleDC(screen), bmp = Native.CreateCompatibleBitmap(screen, w, ht);
                 var old = Native.SelectObject(dc, bmp);
                 try
@@ -148,9 +167,9 @@ namespace OpenDock
                         img = BitmapSource.Create(iw, ih, 96, 96, PixelFormats.Bgr32, null, all, iw * 4);
                     }
                     // Big windows are kept at most 1400 px wide: plenty for half a second of motion, ~4x less memory.
-                    if (img.PixelWidth > 1400)
+                    if (img.PixelWidth > limit)
                     {
-                        double k = 1400.0 / img.PixelWidth;
+                        double k = (double)limit / img.PixelWidth;
                         var small = new TransformedBitmap(img, new ScaleTransform(k, k));
                         int sw = small.PixelWidth, sh = small.PixelHeight;
                         var px = new byte[sw * sh * 4];
@@ -219,7 +238,7 @@ namespace OpenDock
             if ((DateTime.UtcNow - burst).TotalMilliseconds > 250) { burst = DateTime.UtcNow; minimizing = 0; }
             if (++minimizing > 1) return;    // Show Desktop and friends: no Genie storm
             Shot s;
-            if (!shots.TryGetValue(h, out s) || s.Pid!=Owner(h) || (DateTime.UtcNow - s.At).TotalSeconds > 20 || WindowFx.Busy) return;
+            if (!shots.TryGetValue(h, out s) || s.DockOnly || s.Pid!=Owner(h) || (DateTime.UtcNow - s.At).TotalSeconds > 20 || WindowFx.Busy) return;
             // Only if the picture is of the window where it was (it may have moved or resized since).
             var p = new PLACEMENT { length = Marshal.SizeOf(typeof(PLACEMENT)) };
             if (!GetWindowPlacement(h, ref p)) return;
@@ -255,7 +274,7 @@ namespace OpenDock
         public static void Minimize(IntPtr h)
         {
             if(WindowFx.Reverse(h))return;
-            if(!Minimizing || !AppWindow(h) || !WindowFx.Prepare()) { Native.ShowWindow(h,Native.SW_MINIMIZE); return; }
+            if(!Minimizing || !AppWindow(h, true) || !WindowFx.Prepare()) { Native.ShowWindow(h,Native.SW_MINIMIZE); return; }
             uint pid=Owner(h);
             Native.RECT wr,fr;
             if(!Native.GetWindowRect(h,out wr)) { Native.ShowWindow(h,Native.SW_MINIMIZE);return; }
@@ -275,7 +294,10 @@ namespace OpenDock
             var p=new PLACEMENT { length=Marshal.SizeOf(typeof(PLACEMENT)) };
             if(!GetWindowPlacement(h,ref p)){ Native.Activate(h);return; }
             Shot s;
-            if(!shots.TryGetValue(h,out s) || s.Pid!=pid)s=null;
+            // A login handoff can change content without changing the HWND.
+            // After a short reversal window use the live compositor for those apps.
+            if(!shots.TryGetValue(h,out s) || s.Pid!=pid ||
+                (s.DockOnly && (DateTime.UtcNow-s.At).TotalSeconds>3))s=null;
             var to=Visible(p,h);
             if(s!=null && (p.flags&2)==0)
             {
@@ -296,7 +318,7 @@ namespace OpenDock
             bool exists=Native.IsWindow(h);
             if (exists && (Native.IsIconic(h) || Native.IsWindowVisible(h) || ours.Contains(h))) return;
             shots.Remove(h);
-            if (!Closing || ours.Contains(h) || (exists && s.Pid!=Owner(h))) return;
+            if (s.DockOnly || !Closing || ours.Contains(h) || (exists && s.Pid!=Owner(h))) return;
             bool requested=requestedClose==h && (DateTime.UtcNow-requestedAt).TotalMilliseconds<900;
             if (requestedClose==h) requestedClose=IntPtr.Zero;
             if ((DateTime.UtcNow-s.At).TotalSeconds>4) return;
